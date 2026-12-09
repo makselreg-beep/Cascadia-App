@@ -421,7 +421,9 @@ export class FileService {
       if (existing) {
         if (
           existing.itemId !== itemId ||
+          existing.branchId !== (branchId ?? null) ||
           existing.fileHash !== fileHash ||
+          !existing.isLatestVersion ||
           existing.deletedAt
         ) {
           throw new ConflictError(

@@ -235,7 +235,7 @@ export class FileService {
   /**
    * Get storage instance from database settings (with fallback to env)
    */
-  private static async getStorage(): Promise<VaultStorage> {
+  static async getStorage(): Promise<VaultStorage> {
     return StorageFactory.createFromSettings()
   }
 

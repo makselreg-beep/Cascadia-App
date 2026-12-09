@@ -254,6 +254,7 @@ async function validateCheckout(
   request: Request,
   userId: string,
   manifest: CadCheckinManifest,
+  allowUnlockedRoot = false,
 ) {
   const { branch } = await requireBranchAccess(
     userId,
@@ -274,7 +275,8 @@ async function validateCheckout(
     checkout.branchId !== branch.id ||
     checkout.itemMasterId !== manifest.checkout.rootItemMasterId ||
     checkout.currentItemId !== manifest.checkout.rootItemId ||
-    checkout.checkedOutBy !== userId
+    (checkout.checkedOutBy !== userId &&
+      !(allowUnlockedRoot && checkout.checkedOutBy === null))
   ) {
     throw new ConflictError(
       'The manifest does not match an active checkout owned by this user',
@@ -304,7 +306,9 @@ async function validateCheckout(
       'The checked-out root item no longer matches the manifest',
     )
   }
-  await requireItemFileMutation(request, root.id, userId)
+  await requireItemFileMutation(request, root.id, userId, {
+    requireEditable: !allowUnlockedRoot,
+  })
 
   return { branch, checkout, root }
 }
@@ -841,7 +845,12 @@ export class CadCheckinService {
     try {
       const manifest = asManifest(session.manifest)
       const plan = session.filePlan as StoredFilePlan
-      const { branch } = await validateCheckout(request, userId, manifest)
+      const { branch } = await validateCheckout(
+        request,
+        userId,
+        manifest,
+        hasApplied,
+      )
       if (branch.headCommitId !== session.baseCommitId) {
         throw new ConflictError(
           'The branch HEAD changed after CAD check-in prepare',

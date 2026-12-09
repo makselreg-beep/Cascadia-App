@@ -278,7 +278,11 @@ async function validateCheckout(
   }
 
   const root = await ItemService.findById(manifest.checkout.rootItemId)
-  if (!root || root.masterId !== manifest.checkout.rootItemMasterId) {
+  if (
+    !root ||
+    root.masterId !== manifest.checkout.rootItemMasterId ||
+    root.itemType !== 'Part'
+  ) {
     throw new ConflictError('The checked-out root item no longer matches the manifest')
   }
   await requireItemFileMutation(request, root.id, userId)
@@ -392,12 +396,19 @@ export class CadCheckinService {
     const manifest = cadCheckinManifestSchema.parse(input)
     const { branch, checkout } = await validateCheckout(request, userId, manifest)
 
+    const scopeMasterIds = new Set(bomParentMasters(manifest))
     const plannedFiles: Array<PlannedFile> = []
     const acquiredLocks: Array<string> = []
     const now = new Date()
 
     try {
       for (const entry of manifest.files) {
+        if (!scopeMasterIds.has(entry.plmItemMasterId)) {
+          throw new ValidationError(
+            'A CAD file owner must be the root Part or a mapped active component',
+            [{ field: 'files', message: entry.clientFileId }],
+          )
+        }
         if (entry.sizeBytes > MAX_CAD_FILE_BYTES) {
           throw new FileTooLargeError(MAX_CAD_FILE_BYTES, entry.sizeBytes)
         }
@@ -501,6 +512,12 @@ export class CadCheckinService {
         }
         const owner = await ItemService.findById(file.itemId)
         if (!owner) throw new NotFoundError('Item', file.itemId)
+        if (!scopeMasterIds.has(owner.masterId)) {
+          throw new ValidationError(
+            'An explicitly deleted file must belong to the CAD assembly scope',
+            [{ field: 'deletedFiles', message: deleted.fileId }],
+          )
+        }
         await requireFileMutation(request, file.id, userId)
         if (file.isCheckedOut) {
           throw new ConflictError(
@@ -515,12 +532,32 @@ export class CadCheckinService {
         })
       }
 
-      const parentMasterIds = bomParentMasters(manifest)
+      const parentMasterIds = [...scopeMasterIds].sort()
       const parentItems = await resolveBranchItems(parentMasterIds, branch.id)
       // Every parent whose BOM may be replaced must independently satisfy
       // the same item access, RBAC and working-branch edit-lock policy.
       for (const parent of parentItems.values()) {
+        if (parent.itemType !== 'Part') {
+          throw new ValidationError(
+            'Every mapped CAD BOM component must resolve to a Part',
+            [{ field: 'occurrences', message: parent.itemNumber }],
+          )
+        }
         await requireItemFileMutation(request, parent.id, userId)
+      }
+
+      const activeIds = activeOccurrenceIds(manifest)
+      for (const occurrence of manifest.occurrences) {
+        if (!activeIds.has(occurrence.occurrenceId) || !occurrence.plmItemMasterId) {
+          continue
+        }
+        const mapped = parentItems.get(occurrence.plmItemMasterId)
+        if (!mapped || mapped.itemType !== 'Part') {
+          throw new ValidationError(
+            'Every active CAD occurrence mapping must resolve to a Part',
+            [{ field: 'occurrences', message: occurrence.occurrenceId }],
+          )
+        }
       }
 
       const proposed = buildCadBomManifest(manifest)
@@ -744,7 +781,8 @@ export class CadCheckinService {
       const proposed = buildCadBomManifest(manifest)
       if (proposed.unresolved.length > 0 || proposed.issues.length > 0) {
         throw new ValidationError(
-          'CAD BOM cannot be applied while component mappings or occurrence attributes are unresolved',
+          'CAD BOM cannot be applied while component mappings or occurrence ' +
+            'attributes are unresolved',
           [
             ...proposed.unresolved.map((row) => ({
               field: 'occurrences',
@@ -753,7 +791,11 @@ export class CadCheckinService {
             })),
             ...proposed.issues.map((row) => ({
               field: 'occurrences',
-              message: 'Conflicting find numbers for ' + row.parentMasterId + ' → ' + row.childMasterId,
+              message:
+                'Conflicting find numbers for ' +
+                row.parentMasterId +
+                ' → ' +
+                row.childMasterId,
               code: 'CAD_CONFLICTING_FIND_NUMBER',
             })),
           ],
@@ -780,7 +822,9 @@ export class CadCheckinService {
           ])
         }
         const data = await storage.retrieve(upload.storagePath)
-        const entry = manifest.files.find((candidate) => candidate.clientFileId === file.clientFileId)!
+        const entry = manifest.files.find(
+          (candidate) => candidate.clientFileId === file.clientFileId,
+        )!
         if (
           data.length !== entry.sizeBytes ||
           generateFileHash(data) !== entry.sha256 ||
@@ -849,7 +893,9 @@ export class CadCheckinService {
       // records its final Commit.
       for (const planned of plan.files) {
         if (planned.action === 'reuse') continue
-        const entry = manifest.files.find((file) => file.clientFileId === planned.clientFileId)!
+        const entry = manifest.files.find(
+          (file) => file.clientFileId === planned.clientFileId,
+        )!
         const upload = staged.get(planned.clientFileId)
         if (!upload) throw new ValidationError('Missing staged CAD file bytes')
         if (planned.baseFileId) {
@@ -966,7 +1012,12 @@ export class CadCheckinService {
             branch.id,
           )
           if (!source || !target) {
-            throw new ConflictError('A proposed BOM item is no longer available on the branch')
+            throw new ConflictError(
+              'A proposed BOM item is no longer available on the branch',
+            )
+          }
+          if (source.itemType !== 'Part' || target.itemType !== 'Part') {
+            throw new ValidationError('CAD BOM relationships can connect Parts only')
           }
           relationships.push({
             sourceId: source.id,

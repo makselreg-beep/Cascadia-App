@@ -258,6 +258,60 @@ async function validateCheckout(
 
 export class CadCheckinService {
   /**
+   * Reap a bounded number of expired prepared sessions on incoming prepare
+   * traffic. This releases only file locks acquired by the abandoned session.
+   */
+  private static async cleanupExpiredSessions(): Promise<void> {
+    const expired = await db
+      .select()
+      .from(cadCheckinSessions)
+      .where(
+        and(
+          eq(cadCheckinSessions.status, 'prepared'),
+          lt(cadCheckinSessions.expiresAt, new Date()),
+        ),
+      )
+      .limit(25)
+    if (expired.length === 0) return
+
+    const storage = await FileService.getStorage()
+    for (const session of expired) {
+      const [claimed] = await db
+        .update(cadCheckinSessions)
+        .set({ status: 'expired', updatedAt: new Date() })
+        .where(
+          and(
+            eq(cadCheckinSessions.id, session.id),
+            eq(cadCheckinSessions.status, 'prepared'),
+            lt(cadCheckinSessions.expiresAt, new Date()),
+          ),
+        )
+        .returning({ id: cadCheckinSessions.id })
+      if (!claimed) continue
+
+      const plan = session.filePlan as StoredFilePlan
+      const uploads = await db
+        .select()
+        .from(cadCheckinUploads)
+        .where(eq(cadCheckinUploads.sessionId, session.id))
+      await Promise.all(
+        uploads.map((upload) =>
+          storage.delete(upload.storagePath).catch(() => undefined),
+        ),
+      )
+      await Promise.all(
+        plan.files
+          .filter((file) => file.lockAcquiredBySession && file.baseFileId)
+          .map((file) =>
+            FileService.checkInFile(file.baseFileId!, session.createdBy).catch(
+              () => null,
+            ),
+          ),
+      )
+    }
+  }
+
+  /**
    * Validate a complete CAD manifest, reserve changed base files, and return
    * a server-owned file/BOM plan. No uploaded bytes are accepted in this phase.
    */
@@ -266,6 +320,7 @@ export class CadCheckinService {
     userId: string,
     input: unknown,
   ) {
+    await this.cleanupExpiredSessions()
     const manifest = cadCheckinManifestSchema.parse(input)
     const { branch, checkout } = await validateCheckout(request, userId, manifest)
 

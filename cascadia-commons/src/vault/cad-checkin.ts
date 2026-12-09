@@ -15,7 +15,10 @@ import { optionConditionSchema } from '../types/variants'
 export const CAD_CHECKIN_PROTOCOL_VERSION = 1 as const
 
 const uuidSchema = z.string().uuid()
-const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i, 'Expected SHA-256 hex')
+const sha256Schema = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/i, 'Expected SHA-256 hex')
+  .transform((value) => value.toLowerCase())
 
 export const CAD_CHECKIN_FILE_ROLES = [
   'native-cad',
@@ -141,6 +144,16 @@ export const cadCheckinManifestSchema = z
     }
 
     const occurrenceById = new Map<string, number>()
+    for (const [index, file] of manifest.files.entries()) {
+      if (file.plmItemId && !file.plmItemMasterId) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['files', index, 'plmItemMasterId'],
+          message: 'plmItemMasterId is required when plmItemId is supplied',
+        })
+      }
+    }
+
     for (const [index, occurrence] of manifest.occurrences.entries()) {
       if (occurrenceById.has(occurrence.occurrenceId)) {
         context.addIssue({
@@ -207,8 +220,18 @@ export const cadCheckinManifestSchema = z
       }
     }
 
+    const baseFileIds = new Set(
+      manifest.files.flatMap((file) => (file.base ? [file.base.fileId] : [])),
+    )
     const deletedIds = new Set<string>()
     for (const [index, deleted] of manifest.deletedFiles.entries()) {
+      if (baseFileIds.has(deleted.fileId)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['deletedFiles', index, 'fileId'],
+          message: 'A file cannot be present and deleted in the same manifest',
+        })
+      }
       if (deletedIds.has(deleted.fileId)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,

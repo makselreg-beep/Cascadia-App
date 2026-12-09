@@ -396,7 +396,12 @@ export class CadCheckinService {
     const manifest = cadCheckinManifestSchema.parse(input)
     const { branch, checkout } = await validateCheckout(request, userId, manifest)
 
-    const scopeMasterIds = new Set(bomParentMasters(manifest))
+    const scopeMasterIds = new Set([
+      manifest.checkout.rootItemMasterId,
+      ...manifest.occurrences.flatMap((occurrence) =>
+        occurrence.plmItemMasterId ? [occurrence.plmItemMasterId] : [],
+      ),
+    ])
     const plannedFiles: Array<PlannedFile> = []
     const acquiredLocks: Array<string> = []
     const now = new Date()
@@ -532,7 +537,7 @@ export class CadCheckinService {
         })
       }
 
-      const parentMasterIds = [...scopeMasterIds].sort()
+      const parentMasterIds = bomParentMasters(manifest)
       const parentItems = await resolveBranchItems(parentMasterIds, branch.id)
       // Every parent whose BOM may be replaced must independently satisfy
       // the same item access, RBAC and working-branch edit-lock policy.

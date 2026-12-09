@@ -488,10 +488,14 @@ export class CadCheckinService {
           }
 
           const owner = await ItemService.findById(baseFile.itemId)
-          if (!owner || owner.masterId !== entry.plmItemMasterId) {
+          if (
+            !owner ||
+            owner.masterId !== entry.plmItemMasterId ||
+            baseFile.itemId !== item.id
+          ) {
             throw new ValidationError(
-              'The base file does not belong to the PLM item named by the ' +
-                'manifest',
+              'The base file does not belong to the current branch item ' +
+                'named by the manifest',
             )
           }
           await requireFileAccess(entry.base.fileId, userId)

@@ -214,6 +214,7 @@ export const cadCheckinSessions = pgTable(
     filePlan: jsonb('file_plan').notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     finalizedAt: timestamp('finalized_at', { withTimezone: true }),
+    finalCommitId: uuid('final_commit_id'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -244,6 +245,8 @@ export const cadCheckinUploads = pgTable(
     storagePath: text('storage_path').notNull(),
     fileSize: bigint('file_size', { mode: 'number' }).notNull(),
     fileHash: varchar('file_hash', { length: 64 }).notNull(),
+    appliedFileId: uuid('applied_file_id'),
+    appliedAt: timestamp('applied_at', { withTimezone: true }),
     uploadedAt: timestamp('uploaded_at', { withTimezone: true })
       .defaultNow()
       .notNull(),

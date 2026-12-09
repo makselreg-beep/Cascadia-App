@@ -1748,22 +1748,22 @@ export class ItemRelationshipService {
                 .insert(itemRelationships)
                 .values(
                   relationships.map((r) => ({
-              sourceId: r.sourceId,
-              targetId: r.targetId,
-              relationshipType: r.relationshipType,
-              quantity: r.data?.quantity ?? null,
-              referenceDesignator: r.data?.referenceDesignator ?? null,
-              findNumber: r.data?.findNumber ?? null,
-              // Caller keys only: a reserved key in a line's metadata would
-              // otherwise land verbatim on any edge type that is not stamped.
-              metadata: stampInitialAffirmation(
-                userMetadataOf(r.data?.metadata),
-                r,
-                r.userId,
-              ),
-              option: r.data?.option ?? null,
-              targetMakeCode: r.data?.targetMakeCode ?? null,
-              createdBy: r.userId,
+                    sourceId: r.sourceId,
+                    targetId: r.targetId,
+                    relationshipType: r.relationshipType,
+                    quantity: r.data?.quantity ?? null,
+                    referenceDesignator: r.data?.referenceDesignator ?? null,
+                    findNumber: r.data?.findNumber ?? null,
+                    // Caller keys only: a reserved key in a line's metadata would
+                    // otherwise land verbatim on any edge type that is not stamped.
+                    metadata: stampInitialAffirmation(
+                      userMetadataOf(r.data?.metadata),
+                      r,
+                      r.userId,
+                    ),
+                    option: r.data?.option ?? null,
+                    targetMakeCode: r.data?.targetMakeCode ?? null,
+                    createdBy: r.userId,
                   })),
                 )
                 .returning()
@@ -1786,7 +1786,8 @@ export class ItemRelationshipService {
             .where(inArray(items.id, [...targets]))
           await runRelationshipEffects(tx, type, {
             cause: 'link',
-            actorId: relationships[0]?.userId ?? replacementSources[0]?.userId ?? null,
+            actorId:
+              relationships[0]?.userId ?? replacementSources[0]?.userId ?? null,
             sourceId: null,
             targetMasterIds: targetRows.map((row) => row.masterId),
           })
@@ -1797,8 +1798,12 @@ export class ItemRelationshipService {
         // an identical one is both, since it is a new row. This path used to
         // record nothing at all.
         const actorBySource = new Map([
-          ...relationships.map((rel) => [rel.sourceId, rel.userId] as const),
-          ...replacementSources.map((source) => [source.sourceId, source.userId] as const),
+          ...relationships.map(
+            (rel) => [rel.sourceId, rel.userId] as const,
+          ),
+          ...replacementSources.map(
+            (source) => [source.sourceId, source.userId] as const,
+          ),
         ])
         const actorByEdge = new Map(
           relationships.map((rel) => [
@@ -1960,7 +1965,9 @@ export class ItemRelationshipService {
       uniqueItemIds.add(rel.sourceId)
       uniqueItemIds.add(rel.targetId)
     }
-    for (const source of replacementSources) uniqueItemIds.add(source.sourceId)
+    for (const source of replacementSources) {
+      uniqueItemIds.add(source.sourceId)
+    }
     for (const itemId of uniqueItemIds) {
       ThreadCacheService.invalidateForItem(itemId).catch((err) => {
         itemLogger.warn({ err }, 'Failed to invalidate thread cache')

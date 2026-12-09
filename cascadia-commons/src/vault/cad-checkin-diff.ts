@@ -35,6 +35,8 @@ export interface CadBomManifestIssue {
   parentMasterId: string
   childMasterId: string
   referenceDesignator: string | null
+  option: OptionCondition | null
+  targetMakeCode: string | null
   occurrenceIds: Array<string>
   findNumbers: Array<number | null>
 }
@@ -185,8 +187,12 @@ export function buildCadBomManifest(
         parentMasterId: line.parentMasterId,
         childMasterId: line.childMasterId,
         referenceDesignator: line.referenceDesignator,
-        occurrenceIds: line.occurrenceIds,
-        findNumbers,
+        option: line.option,
+        targetMakeCode: line.targetMakeCode,
+        occurrenceIds: [...line.occurrenceIds].sort(),
+        findNumbers: [...findNumbers].sort(
+          (a, b) => (a ?? -1) - (b ?? -1),
+        ),
       })
     }
     lines.push({
@@ -201,24 +207,28 @@ export function buildCadBomManifest(
     })
   }
 
-  lines.sort((a, b) => cadBomLineKey(a).localeCompare(cadBomLineKey(b)))
-  unresolved.sort((a, b) => a.occurrenceId.localeCompare(b.occurrenceId))
+  const compareText = (a: string, b: string): number =>
+    a < b ? -1 : a > b ? 1 : 0
+
+  lines.sort((a, b) => compareText(cadBomLineKey(a), cadBomLineKey(b)))
+  unresolved.sort((a, b) => compareText(a.occurrenceId, b.occurrenceId))
   issues.sort((a, b) =>
-    cadBomLineKey({
-      parentMasterId: a.parentMasterId,
-      childMasterId: a.childMasterId,
-      referenceDesignator: a.referenceDesignator,
-      option: null,
-      targetMakeCode: null,
-      quantity: 0,
-      findNumber: null,
-    }).localeCompare(
+    compareText(
+      cadBomLineKey({
+        parentMasterId: a.parentMasterId,
+        childMasterId: a.childMasterId,
+        referenceDesignator: a.referenceDesignator,
+        option: a.option,
+        targetMakeCode: a.targetMakeCode,
+        quantity: 0,
+        findNumber: null,
+      }),
       cadBomLineKey({
         parentMasterId: b.parentMasterId,
         childMasterId: b.childMasterId,
         referenceDesignator: b.referenceDesignator,
-        option: null,
-        targetMakeCode: null,
+        option: b.option,
+        targetMakeCode: b.targetMakeCode,
         quantity: 0,
         findNumber: null,
       }),
@@ -233,7 +243,9 @@ export function diffCadBomLines(
   current: Array<CadBomLine>,
   proposed: Array<CadBomLine>,
 ): Array<CadBomChange> {
-  const currentByKey = new Map(current.map((line) => [cadBomLineKey(line), line]))
+  const currentByKey = new Map(
+    current.map((line) => [cadBomLineKey(line), line]),
+  )
   const proposedByKey = new Map(
     proposed.map((line) => [cadBomLineKey(line), line]),
   )

@@ -1,6 +1,8 @@
 # Project state
 
-Last reconciled: 2026-12-09  
+Last reconciled: 2026-12-09
+
+The project continuity documents and root agent instructions were added in commits through `e79cd68`. PR #1 description now links to the handover entry point.  
 Repository: `makselreg-beep/Cascadia-App`  
 Local working directory reported by owner: `C:\PLM\cascadia-plm3-source`
 
@@ -9,7 +11,7 @@ Local working directory reported by owner: `C:\PLM\cascadia-plm3-source`
 | Field | Value |
 |---|---|
 | Working branch | `feature/cad-checkin-sync` |
-| Recorded HEAD | `cd5f0b4ee985d8035091dddbe9c69e3d5351bb5c` |
+| Recorded HEAD | `e79cd68d62f8cb83c2f5b94e4b02550aa5483353` |
 | Fork remote | `fork` → `https://github.com/makselreg-beep/Cascadia-App` |
 | Active PR | [#1 — Draft: CAD check-in synchronization API and BOM sync](https://github.com/makselreg-beep/Cascadia-App/pull/1) |
 | PR base | `abelle/pdm-server` |

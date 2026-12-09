@@ -912,6 +912,11 @@ export class CadCheckinService {
           originalFileName: entry.fileName,
           mimeType: entry.mimeType,
           size: entry.sizeBytes,
+          role: entry.role,
+          relativePath: entry.relativePath,
+          sourceApplication: manifest.source.application,
+          sourceVersion: manifest.source.version,
+          sourceDocumentId: manifest.source.documentId,
         }
 
         let result

@@ -76,6 +76,29 @@ The server:
 
 Blob writes happen before the database transaction. If the database transaction fails, newly written unreferenced blobs are discarded, following the existing vault storage pattern.
 
+### HTTP API v1
+
+The server exposes the protocol under `/api/v1/cad-checkins`:
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/prepare` | Submit the manifest and receive a persistent session, per-file plan, and BOM preview |
+| PUT | `/:sessionId/files/:clientFileId` | Upload raw binary bytes for one file whose plan is `upload` |
+| POST | `/:sessionId/finalize` | Verify staged bytes, apply file and BOM changes, create the branch Commit, and release the root checkout |
+| POST | `/:sessionId/abort` | Abandon a prepared session, remove staged blobs, and release file locks acquired by that session |
+
+The upload request body is the file itself (not multipart form data). The current per-file upload limit is 100 MiB. Sessions expire after two hours. A client must upload only entries returned with `uploadRequired: true`; entries planned as `reuse` require no transfer.
+
+Prepare also verifies that the root checkout belongs to the caller and that every active BOM parent is editable on the same branch. This means a nested subassembly whose own BOM is being synchronized must have its branch working copy checked out by the caller. A changed existing vault file is locked during prepare; abort releases only locks that the session itself acquired.
+
+### Persistence and retry behavior
+
+Session manifests and file plans are persisted in PostgreSQL. Uploaded bytes are stored under a session-specific staging path and are not visible as ordinary vault attachments. The server verifies size and SHA-256 both when receiving the upload and again during finalize.
+
+Vault file writes use deterministic target IDs from the session plan, so retrying finalize after a partial failure reuses an already-created file row/version rather than creating a duplicate. BOM replacement is performed through the relationship batch service: all active parent BOMs, including parents whose proposed BOM is empty, are replaced in one database transaction. The final branch Commit and the session's finalized marker are written in one transaction.
+
+The storage backend and PostgreSQL cannot participate in one distributed ACID transaction. Staged blobs are therefore retained when finalize fails so the same session can be retried; successfully applied file writes are idempotent. The BOM replacement itself is atomic. This is an explicit saga-style boundary, not a claim that filesystem/S3 writes and every vault row update share one database transaction.
+
 ## 5. Structural comparison
 
 Occurrences are compared by `occurrenceId`. The server reports added, removed, and changed occurrences. For BOM synchronization, each occurrence must resolve to a PLM Part master. Unmapped occurrences are reported separately and are never inferred from a filename alone.

@@ -49,7 +49,7 @@ function manifest() {
         clientFileId: 'file-child',
         name: 'Bracket',
         partNumber: 'PN-001',
-        path: ['Assembly', 'Bracket<escape></escape>'],
+        path: ['Assembly', 'Bracket'],
         suppressed: false,
       },
     ],
@@ -84,8 +84,13 @@ describe('cadCheckinManifestSchema', () => {
   })
 
   it('rejects an occurrence that references an unknown parent', () => {
-    const input = manifest()
-    input.occurrences[0]!.parentOccurrenceId = 'missing-parent'
+    const base = manifest()
+    const input = {
+      ...base,
+      occurrences: [
+        { ...base.occurrences[0]!, parentOccurrenceId: 'missing-parent' },
+      ],
+    }
 
     const parsed = cadCheckinManifestSchema.safeParse(input)
     expect(parsed.success).toBe(false)
@@ -95,15 +100,20 @@ describe('cadCheckinManifestSchema', () => {
   })
 
   it('rejects cyclic occurrence trees', () => {
-    const input = manifest()
-    input.occurrences.push({
-      occurrenceId: 'occurrence-2',
-      parentOccurrenceId: 'occurrence-1',
-      name: 'Nested',
-      path: ['Assembly', 'Bracket', 'Nested'],
-      suppressed: false,
-    })
-    input.occurrences[0]!.parentOccurrenceId = 'occurrence-2'
+    const base = manifest()
+    const input = {
+      ...base,
+      occurrences: [
+        { ...base.occurrences[0]!, parentOccurrenceId: 'occurrence-2' },
+        {
+          occurrenceId: 'occurrence-2',
+          parentOccurrenceId: 'occurrence-1',
+          name: 'Nested',
+          path: ['Assembly', 'Bracket', 'Nested'],
+          suppressed: false,
+        },
+      ],
+    }
 
     const parsed = cadCheckinManifestSchema.safeParse(input)
     expect(parsed.success).toBe(false)
@@ -125,15 +135,20 @@ describe('cadCheckinManifestSchema', () => {
   })
 
   it('requires a stable Part master ID whenever a branch item ID is supplied', () => {
-    const input = manifest()
-    delete input.occurrences[0]!.plmItemMasterId
+    const base = manifest()
+    const { plmItemMasterId: _masterId, ...withoutMaster } =
+      base.occurrences[0]!
+    const input = { ...base, occurrences: [withoutMaster] }
 
     expect(cadCheckinManifestSchema.safeParse(input).success).toBe(false)
   })
 
   it('rejects a component file reference that is absent from the file inventory', () => {
-    const input = manifest()
-    input.occurrences[0]!.clientFileId = 'missing-file'
+    const base = manifest()
+    const input = {
+      ...base,
+      occurrences: [{ ...base.occurrences[0]!, clientFileId: 'missing-file' }],
+    }
 
     expect(cadCheckinManifestSchema.safeParse(input).success).toBe(false)
   })

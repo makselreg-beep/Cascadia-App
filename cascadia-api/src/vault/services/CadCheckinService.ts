@@ -1021,20 +1021,6 @@ export class CadCheckinService {
         )!
         const upload = staged.get(planned.clientFileId)
         if (!upload) throw new ValidationError('Missing staged CAD file bytes')
-        if (planned.baseFileId) {
-          await requireFileMutation(request, planned.baseFileId, userId)
-        } else {
-          const access = await requireItemFileMutation(
-            request,
-            planned.itemId,
-            userId,
-          )
-          await requireUploadBranchContext(
-            access.item,
-            access.branch,
-            branch.id,
-          )
-        }
         const metadata: FileUploadMetadata = {
           originalFileName: entry.fileName,
           mimeType: entry.mimeType,
@@ -1100,9 +1086,9 @@ export class CadCheckinService {
         }
         if (!result) {
           throw new ConflictError(
-            'A changed CAD file did not produce a new File Version', {
-            clientFileId: planned.clientFileId,
-          })
+            'A changed CAD file did not produce a new File Version',
+            { clientFileId: planned.clientFileId },
+          )
         }
         await db
           .update(cadCheckinUploads)

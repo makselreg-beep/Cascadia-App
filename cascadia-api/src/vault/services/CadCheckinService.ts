@@ -17,7 +17,6 @@ import {
   cadCheckinSessions,
   cadCheckinUploads,
   items,
-  vaultFiles,
 } from '@/db/schema'
 import {
   ConflictError,
@@ -33,7 +32,6 @@ import {
 import { FileService } from '@/vault/services/FileService'
 import { ItemRelationshipService } from '@/items/services/ItemRelationshipService'
 import { ItemService } from '@/items/services/ItemService'
-import { BranchService } from '@/services/BranchService'
 import { CheckoutService } from '@/services/CheckoutService'
 import { CommitService } from '@/services/CommitService'
 import { VersionResolver } from '@/services/VersionResolver'
@@ -597,7 +595,7 @@ export class CadCheckinService {
     try {
       const manifest = asManifest(session.manifest)
       const plan = session.filePlan as StoredFilePlan
-      const { branch, checkout } = await validateCheckout(request, userId, manifest)
+      const { branch } = await validateCheckout(request, userId, manifest)
       if (branch.headCommitId !== session.baseCommitId) {
         throw new ConflictError('The branch HEAD changed after CAD check-in prepare')
       }

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { randomUUID } from 'node:crypto'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, lt, or } from 'drizzle-orm'
 import {
   buildCadBomManifest,
   diffCadBomLines,
@@ -75,6 +75,7 @@ interface SessionRow {
   manifest: unknown
   filePlan: unknown
   expiresAt: Date
+  updatedAt: Date
   finalCommitId: string | null
 }
 
@@ -89,6 +90,12 @@ function assertSessionLive(session: SessionRow, userId: string): void {
   if (session.status === 'finalized') return
   if (session.status !== 'prepared' && session.status !== 'finalizing') {
     throw new ConflictError('CAD check-in session is no longer active')
+  }
+  if (
+    session.status === 'finalizing' &&
+    session.updatedAt.getTime() > Date.now() - 30 * 60 * 1000
+  ) {
+    throw new ConflictError('This CAD check-in session is already being finalized')
   }
   if (session.expiresAt.getTime() <= Date.now()) {
     throw new ConflictError('CAD check-in session has expired; prepare a new session')
@@ -583,7 +590,13 @@ export class CadCheckinService {
         and(
           eq(cadCheckinSessions.id, sessionId),
           eq(cadCheckinSessions.createdBy, userId),
-          eq(cadCheckinSessions.status, 'prepared'),
+          or(
+            eq(cadCheckinSessions.status, 'prepared'),
+            and(
+              eq(cadCheckinSessions.status, 'finalizing'),
+              lt(cadCheckinSessions.updatedAt, new Date(Date.now() - 30 * 60 * 1000)),
+            ),
+          ),
         ),
       )
       .returning()
@@ -770,14 +783,18 @@ export class CadCheckinService {
 
       for (const deletion of plan.deletedFiles) {
         const file = await FileService.getFileMetadata(deletion.fileId)
-        if (!file || file.deletedAt) continue
-        if (!file.isLatestVersion || file.fileVersion !== deletion.fileVersion) {
-          throw new ConflictError('An explicitly deleted file changed after prepare', {
-            fileId: deletion.fileId,
-          })
+        if (!file) continue
+        if (!file.deletedAt) {
+          if (!file.isLatestVersion || file.fileVersion !== deletion.fileVersion) {
+            throw new ConflictError('An explicitly deleted file changed after prepare', {
+              fileId: deletion.fileId,
+            })
+          }
+          await requireFileMutation(request, file.id, userId)
+          await FileService.deleteFile(file.id, userId, { skipCommit: true })
         }
-        await requireFileMutation(request, file.id, userId)
-        await FileService.deleteFile(file.id, userId, { skipCommit: true })
+        // A retry after the soft-delete but before Commit creation must still
+        // include the deletion in the consolidated history entry.
         addFieldChange(
           deletion.itemId,
           'file_removed',
@@ -962,7 +979,7 @@ export class CadCheckinService {
       )
     }
 
-    await db
+    const [aborted] = await db
       .update(cadCheckinSessions)
       .set({ status: 'aborted', updatedAt: new Date() })
       .where(
@@ -971,6 +988,10 @@ export class CadCheckinService {
           eq(cadCheckinSessions.status, 'prepared'),
         ),
       )
+      .returning({ id: cadCheckinSessions.id })
+    if (!aborted) {
+      throw new ConflictError('The CAD check-in session changed state; it was not aborted')
+    }
 
     const storage = await FileService.getStorage()
     await Promise.all(

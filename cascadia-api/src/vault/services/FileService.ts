@@ -1733,6 +1733,18 @@ export class FileService {
 
     // If new file data provided, create new version
     if (newFileData && metadata) {
+      if (!validateFileSize(newFileData.length)) {
+        throw new FileTooLargeError(100 * 1024 * 1024, newFileData.length)
+      }
+
+      if (!isFileTypeAllowed(metadata.originalFileName, metadata.mimeType)) {
+        const ext = getFileExtension(metadata.originalFileName)
+        throw new FileTypeNotAllowedError(
+          ext || metadata.mimeType,
+          getAllowedExtensions(),
+        )
+      }
+
       // Get item info
       const result = await db
         .select()

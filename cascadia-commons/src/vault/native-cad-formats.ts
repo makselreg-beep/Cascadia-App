@@ -62,6 +62,15 @@ export const NATIVE_CAD_EXTENSIONS = [
   '.f3z',
   // Rhino
   '.3dm',
+  // KOMPAS-3D
+  '.m3d',
+  '.a3d',
+  '.t3d',
+  '.cdw',
+  '.frw',
+  '.spw',
+  '.kdw',
+  '.tbl',
 ] as const
 
 const NATIVE_CAD_EXTENSION_SET: ReadonlySet<string> = new Set(

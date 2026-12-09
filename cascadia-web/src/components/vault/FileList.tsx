@@ -16,6 +16,7 @@ import {
   Music,
   Trash2,
   Unlock,
+  Upload,
   Video,
 } from 'lucide-react'
 import { isDisplayableImage } from '@cascadia/commons/vault/image-files'
@@ -244,21 +245,51 @@ export function FileList({
     }
   }
 
-  const handleCheckIn = async (fileId: string) => {
+  const handleCheckIn = (fileId: string) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+
+    input.onchange = async () => {
+      const selectedFile = input.files?.[0]
+      if (!selectedFile) return
+
+      const formData = new FormData()
+      formData.append('file', selectedFile)
+
+      try {
+        const response = await fetch(`/api/v1/files/${fileId}/checkin`, {
+          method: 'POST',
+          body: formData,
+        })
+
+        if (!response.ok) {
+          throw await apiErrorFromResponse(response, 'Check-in failed')
+        }
+
+        await loadFiles()
+        onFileCheckedIn?.(fileId)
+      } catch (err) {
+        handleError(err, { title: 'Check-in failed' })
+      }
+    }
+
+    input.click()
+  }
+
+  const handleUnlockWithoutChanges = async (fileId: string) => {
     try {
       const response = await fetch(`/api/v1/files/${fileId}/checkin`, {
         method: 'POST',
       })
 
       if (!response.ok) {
-        throw await apiErrorFromResponse(response, 'Checkin failed')
+        throw await apiErrorFromResponse(response, 'Unlock failed')
       }
 
-      // Reload files to get updated status
       await loadFiles()
       onFileCheckedIn?.(fileId)
     } catch (err) {
-      handleError(err, { title: 'Checkin failed' })
+      handleError(err, { title: 'Unlock failed' })
     }
   }
 
@@ -727,7 +758,15 @@ export function FileList({
               variant="ghost"
               size="icon"
               onClick={() => handleCheckIn(file.id)}
-              title="Check In"
+              title="Check In New Version"
+            >
+              <Upload className="w-4 h-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => handleUnlockWithoutChanges(file.id)}
+              title="Unlock Without Changes"
             >
               <Unlock className="w-4 h-4" />
             </Button>

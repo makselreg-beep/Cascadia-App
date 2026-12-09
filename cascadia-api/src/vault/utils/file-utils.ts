@@ -127,6 +127,15 @@ const ALLOWED_EXTENSIONS = new Set([
   '.3mf',
   '.glb',
   '.gltf',
+  // KOMPAS-3D
+  '.m3d',
+  '.a3d',
+  '.t3d',
+  '.cdw',
+  '.frw',
+  '.spw',
+  '.kdw',
+  '.tbl',
   '.dwg',
   '.dxf',
   '.ipt',
@@ -265,7 +274,7 @@ export function isCADFile(filename: string): boolean {
     '.glb', // glTF Binary
     '.gltf', // glTF
   ]
-  return cadExtensions.includes(ext)
+  return cadExtensions.includes(ext) || isNativeCadFile(filename)
 }
 
 /**
@@ -427,6 +436,9 @@ export function detectFileCategory(
     '.ply',
     '.glb',
     '.gltf',
+    '.m3d',
+    '.a3d',
+    '.t3d',
   ]
   if (cadModelExtensions.includes(ext)) {
     return 'cad_model'
@@ -448,9 +460,15 @@ export function detectFileCategory(
     '.idw', // Inventor Drawing
     '.drw', // Creo Drawing
     '.catdrawing', // CATIA Drawing
+    '.cdw',
+    '.frw',
   ]
   if (drawingExtensions.includes(ext)) {
     return 'drawing'
+  }
+
+  if (ext === '.spw') {
+    return 'specification'
   }
 
   // Drawings exported to a container format
@@ -517,6 +535,14 @@ export function getCADFormat(filename: string): string | null {
     '.ply': 'PLY',
     '.glb': 'glTF',
     '.gltf': 'glTF',
+    '.m3d': 'KOMPAS-3D',
+    '.a3d': 'KOMPAS-3D',
+    '.t3d': 'KOMPAS-3D',
+    '.cdw': 'KOMPAS-3D',
+    '.frw': 'KOMPAS-3D',
+    '.spw': 'KOMPAS-3D',
+    '.kdw': 'KOMPAS-3D',
+    '.tbl': 'KOMPAS-3D',
   }
   return formats[ext] || null
 }

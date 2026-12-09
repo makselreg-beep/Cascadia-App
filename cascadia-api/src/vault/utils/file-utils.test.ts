@@ -21,6 +21,14 @@ describe('detectFileCategory', () => {
       ['ASSY-100.slddrw', 'drawing'],
       ['ASSY-100.dwg', 'drawing'],
       ['ASSY-100.catdrawing', 'drawing'],
+      ['lever.m3d', 'cad_model'],
+      ['assembly.a3d', 'cad_model'],
+      ['technology.t3d', 'cad_model'],
+      ['drawing.cdw', 'drawing'],
+      ['fragment.frw', 'drawing'],
+      ['parts.spw', 'specification'],
+      ['note.kdw', 'reference'],
+      ['table.tbl', 'reference'],
     ])('%s -> %s', (filename, expected) => {
       expect(detectFileCategory(filename, 'application/octet-stream')).toBe(
         expected,
@@ -77,8 +85,16 @@ describe('isFileTypeAllowed', () => {
       isFileTypeAllowed('cascadia-installer.exe', 'application/octet-stream'),
     ).toBe(true)
   })
-})
 
+  it.each(['.m3d', '.a3d', '.t3d', '.cdw', '.frw', '.spw', '.kdw', '.tbl'])(
+    'allows KOMPAS-3D format %s',
+    (ext) => {
+      expect(isFileTypeAllowed(`test${ext}`, 'application/octet-stream')).toBe(
+        true,
+      )
+    },
+  )
+})
 describe('nativeCadNamingMode', () => {
   afterEach(() => {
     delete process.env.VAULT_NATIVE_CAD_NAMING

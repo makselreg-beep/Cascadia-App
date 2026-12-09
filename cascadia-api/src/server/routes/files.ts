@@ -526,7 +526,9 @@ app.post(
 
             return {
               success: true,
-              message: 'File checked in with new version',
+              message: newVersion
+                ? 'File checked in with new version'
+                : 'File checked in; content is unchanged',
               newVersion,
             }
           }

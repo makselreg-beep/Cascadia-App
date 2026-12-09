@@ -112,6 +112,10 @@ export interface UploadFileOptions {
   uploadedBy: string
   maxSizeBytes?: number
   allowDuplicates?: boolean
+  /** Defer history commit creation to a compound operation. */
+  skipCommit?: boolean
+  /** Optional stable id supplied by an idempotent compound upload. */
+  fileId?: string
   /** Designate this upload as the item's thumbnail (image files only) */
   isItemThumbnail?: boolean
   /** Null/omitted means common to every execution of the owning Part. */
@@ -231,7 +235,7 @@ export class FileService {
   /**
    * Get storage instance from database settings (with fallback to env)
    */
-  private static async getStorage(): Promise<VaultStorage> {
+  static async getStorage(): Promise<VaultStorage> {
     return StorageFactory.createFromSettings()
   }
 
@@ -334,6 +338,8 @@ export class FileService {
       uploadedBy,
       maxSizeBytes = 100 * 1024 * 1024, // 100MB default
       allowDuplicates = true, // Opt-in: set false to reject files with duplicate SHA-256 hashes per item
+      skipCommit = false,
+      fileId: requestedFileId,
       isItemThumbnail = false,
       applicability = null,
     } = options
@@ -408,6 +414,27 @@ export class FileService {
     // Generate file hash
     const fileHash = await generateFileHash(file)
 
+    // A compound CAD check-in supplies a stable file id so a retried finalize
+    // can discover the already-created row instead of creating a duplicate.
+    if (requestedFileId) {
+      const existing = await this.getFileMetadata(requestedFileId)
+      if (existing) {
+        if (
+          existing.itemId !== itemId ||
+          existing.branchId !== (branchId ?? null) ||
+          existing.fileHash !== fileHash ||
+          !existing.isLatestVersion ||
+          existing.deletedAt
+        ) {
+          throw new ConflictError(
+            'The idempotent upload id is already associated with different file content',
+            { operation: 'FileService.uploadFile', fileId: requestedFileId },
+          )
+        }
+        return existing
+      }
+    }
+
     // Check for duplicates if not allowed
     if (!allowDuplicates) {
       const existing = await db
@@ -428,7 +455,7 @@ export class FileService {
     }
 
     // Generate unique file ID
-    const fileId = crypto.randomUUID()
+    const fileId = requestedFileId ?? crypto.randomUUID()
 
     // Sanitize filename
     const sanitized = sanitizeFilename(metadata.originalFileName)
@@ -573,7 +600,7 @@ export class FileService {
     }
 
     // Track file attachment in commit history
-    if (item.designId) {
+    if (item.designId && !skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(itemId)
@@ -1297,7 +1324,11 @@ export class FileService {
   /**
    * Delete a file (soft delete)
    */
-  static async deleteFile(fileId: string, userId: string): Promise<void> {
+  static async deleteFile(
+    fileId: string,
+    userId: string,
+    options: { skipCommit?: boolean } = {},
+  ): Promise<void> {
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
@@ -1350,7 +1381,7 @@ export class FileService {
     })
 
     // Track file removal in commit history
-    if (item?.designId) {
+    if (item?.designId && !options.skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(file.itemId)
@@ -1401,6 +1432,50 @@ export class FileService {
         )
       }
     }
+  }
+
+  /** Record a CAD tombstone and its audit history in the caller's transaction. */
+  static async deleteCadFile(
+    tx: TransactionClient,
+    expected: {
+      fileId: string
+      itemId: string
+      branchId: string
+      fileVersion: number
+    },
+    userId: string,
+  ) {
+    const [deleted] = await tx
+      .update(vaultFiles)
+      .set({ deletedAt: new Date(), deletedBy: userId })
+      .where(
+        and(
+          eq(vaultFiles.id, expected.fileId),
+          eq(vaultFiles.itemId, expected.itemId),
+          eq(vaultFiles.branchId, expected.branchId),
+          eq(vaultFiles.fileVersion, expected.fileVersion),
+          eq(vaultFiles.isLatestVersion, true),
+          eq(vaultFiles.isCheckedOut, false),
+          isNull(vaultFiles.deletedAt),
+        ),
+      )
+      .returning()
+    if (!deleted) {
+      throw new ConflictError(
+        'The CAD tombstone no longer matches an unlocked current File Version',
+        {
+          fileId: expected.fileId,
+        },
+      )
+    }
+    await recordFileEvent(tx, FILE_DELETED, userId, null, deleted)
+    await tx.insert(vaultFileHistory).values({
+      fileId: deleted.id,
+      action: 'delete',
+      performedBy: userId,
+      details: { originalFileName: deleted.originalFileName },
+    })
+    return deleted
   }
 
   /**
@@ -1714,7 +1789,29 @@ export class FileService {
     userId: string,
     newFileData?: Buffer,
     metadata?: FileUploadMetadata,
+    options: { newFileId?: string } = {},
   ): Promise<FileRecord | null> {
+    // The new-version id is stable within a CAD check-in session. If a prior
+    // attempt committed the version but lost its response, return that row.
+    if (options.newFileId) {
+      const applied = await this.getFileMetadata(options.newFileId)
+      if (applied) {
+        const submittedHash = newFileData ? generateFileHash(newFileData) : null
+        if (
+          applied.isLatestVersion &&
+          !applied.deletedAt &&
+          submittedHash !== null &&
+          applied.fileHash === submittedHash
+        ) {
+          return applied
+        }
+        throw new ConflictError(
+          'The idempotent check-in id is already associated with different file content',
+          { operation: 'FileService.checkInFile', fileId: options.newFileId },
+        )
+      }
+    }
+
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
@@ -1730,9 +1827,13 @@ export class FileService {
     }
 
     let newVersion: FileRecord | null = null
+    // A check-in is a content version only when the bytes actually differ.
+    // Compute the digest once, on the server; a byte-identical save releases
+    // the lock without manufacturing another immutable File Version.
+    const submittedHash =
+      newFileData && metadata ? generateFileHash(newFileData) : null
 
-    // If new file data provided, create new version
-    if (newFileData && metadata) {
+    if (newFileData && metadata && submittedHash !== file.fileHash) {
       if (!validateFileSize(newFileData.length)) {
         throw new FileTooLargeError(100 * 1024 * 1024, newFileData.length)
       }
@@ -1775,8 +1876,8 @@ export class FileService {
 
       // Create new version
       const newVersionNumber = file.fileVersion + 1
-      const newFileId = crypto.randomUUID()
-      const fileHash = await generateFileHash(newFileData)
+      const newFileId = options.newFileId ?? crypto.randomUUID()
+      const fileHash = submittedHash!
       const sanitized = sanitizeFilename(stored.originalFileName)
       const storagePath = generateStoragePath(
         item.masterId,
@@ -1877,15 +1978,33 @@ export class FileService {
 
       newVersion = newRecord as FileRecord
     } else {
-      // Just unlock without new version
-      await db
+      // No new version is needed when the submitted bytes match the current
+      // head (or when the caller checks in without uploading). Release only
+      // the lock we still own; a concurrent supersede/unlock must not be
+      // overwritten by this stale request.
+      const released = await db
         .update(vaultFiles)
         .set({
           isCheckedOut: false,
           checkedOutBy: null,
           checkedOutAt: null,
         })
-        .where(eq(vaultFiles.id, fileId))
+        .where(
+          and(
+            eq(vaultFiles.id, fileId),
+            eq(vaultFiles.isLatestVersion, true),
+            eq(vaultFiles.isCheckedOut, true),
+            eq(vaultFiles.checkedOutBy, userId),
+          ),
+        )
+        .returning({ id: vaultFiles.id })
+
+      if (released.length === 0) {
+        throw new ConflictError(
+          `File '${file.originalFileName}' was superseded or unlocked while this check-in was being written; check the file's current version before checking in again`,
+          { operation: 'FileService.checkInFile', fileId },
+        )
+      }
     }
 
     // Log checkin action

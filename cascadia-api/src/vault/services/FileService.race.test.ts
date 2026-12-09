@@ -60,11 +60,13 @@ import { and, eq } from 'drizzle-orm'
 import { FileService } from './FileService'
 import type { TestUser } from '@/__tests__/fixtures/users'
 import type { FileUploadMetadata } from '@/vault/storage'
+import { generateFileHash } from '@/vault/utils'
 import { ConcurrentTestDatabase } from '@/__tests__/helpers/concurrent-db'
 import { insertTestUserWithRole } from '@/__tests__/fixtures/users'
 import { insertTestDocument } from '@/__tests__/fixtures/items'
 import { vaultFileHistory, vaultFiles } from '@/db/schema'
 import { takeFirst } from '@/db/take-first'
+import { BranchService } from '@/services/BranchService'
 import { LocalFileStorage, StorageFactory } from '@/vault/storage'
 import {
   AppError,
@@ -191,6 +193,68 @@ describe('FileService — vault writes under real concurrency', () => {
       .set({ isCheckedOut: true, checkedOutBy: holderId, checkedOutAt: since })
       .where(eq(vaultFiles.id, fileId))
   }
+
+  it('conditions CAD deletion on the exact unlocked current branch version', async () => {
+    const { fileId, itemId, contenders } = await contendedFile('cad-tombstone')
+    const [owner] = contenders
+    if (!owner) throw new Error('Missing tombstone test owner')
+    const item = await concurrent.db.query.items.findFirst({
+      where: (row, { eq: equals }) => equals(row.id, itemId),
+    })
+    if (!item?.designId) throw new Error('Missing tombstone test design')
+    const branch = await BranchService.createWorkspaceBranch(
+      item.designId,
+      owner.id,
+      'CAD',
+    )
+    const otherBranch = await BranchService.createWorkspaceBranch(
+      item.designId,
+      owner.id,
+      'Other',
+    )
+    const expected = { fileId, itemId, branchId: branch.id, fileVersion: 1 }
+    const remove = (target: typeof expected = expected) =>
+      concurrent.db.transaction((tx) =>
+        FileService.deleteCadFile(tx, target, owner.id),
+      )
+
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ branchId: branch.id })
+      .where(eq(vaultFiles.id, fileId))
+    await expect(
+      remove({ ...expected, branchId: otherBranch.id }),
+    ).rejects.toThrow(ConflictError)
+    await expect(remove({ ...expected, itemId: owner.id })).rejects.toThrow(
+      ConflictError,
+    )
+    await expect(remove({ ...expected, fileVersion: 2 })).rejects.toThrow(
+      ConflictError,
+    )
+
+    await forceLock(fileId, owner.id, new Date())
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await FileService.checkInFile(fileId, owner.id)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ isLatestVersion: false })
+      .where(eq(vaultFiles.id, fileId))
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ isLatestVersion: true })
+      .where(eq(vaultFiles.id, fileId))
+    expect((await rowFor(fileId)).deletedAt).toBeNull()
+    expect(await historyFor(fileId, 'delete')).toHaveLength(0)
+
+    const outcomes = await Promise.allSettled([remove(), remove()])
+    expect(
+      outcomes.filter((outcome) => outcome.status === 'fulfilled'),
+    ).toHaveLength(1)
+    expect((await rowFor(fileId)).deletedAt).not.toBeNull()
+    expect(await historyFor(fileId, 'delete')).toHaveLength(1)
+  })
 
   describe('checkOutFile — concurrent acquisition', () => {
     it('gives the lock to exactly one of eight simultaneous callers', async () => {
@@ -371,6 +435,38 @@ describe('FileService — vault writes under real concurrency', () => {
       }
 
       await expectIntactChain(itemId, 2)
+    })
+
+    it('does not create a new File Version when the checked-in bytes are identical', async () => {
+      const { fileId, itemId, contenders } = await contendedFile(
+        'chain-checkin-identical',
+      )
+      const [holder] = contenders
+      const originalBytes = Buffer.from('unchanged-original')
+
+      await concurrent.db
+        .update(vaultFiles)
+        .set({ fileHash: generateFileHash(originalBytes) })
+        .where(eq(vaultFiles.id, fileId))
+
+      await FileService.checkOutFile(fileId, holder!.id)
+
+      const result = await FileService.checkInFile(
+        fileId,
+        holder!.id,
+        originalBytes,
+        CHECKIN_METADATA,
+      )
+
+      expect(result).toBeNull()
+      const chain = await expectIntactChain(itemId, 1)
+      expect(chain[0]?.fileVersion).toBe(1)
+      expect(chain[0]?.isCheckedOut).toBe(false)
+      expect(chain[0]?.checkedOutBy).toBeNull()
+
+      const logged = await historyFor(fileId, 'checkin')
+      expect(logged).toHaveLength(1)
+      expect(logged[0]?.details).toMatchObject({ newVersion: null })
     })
 
     it('lets exactly one of two simultaneous check-ins take the chain head', async () => {

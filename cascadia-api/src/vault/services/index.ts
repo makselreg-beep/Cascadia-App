@@ -3,3 +3,4 @@
 
 export * from './CadModelNodeService'
 export * from './FileService'
+export * from './CadCheckinService'

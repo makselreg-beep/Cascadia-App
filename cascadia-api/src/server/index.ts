@@ -12,6 +12,7 @@ import auth from './routes/auth'
 import branchItems from './routes/branch-items'
 import branches from './routes/branches'
 import changeOrders from './routes/change-orders'
+import cadCheckins from './routes/cad-checkins'
 import commits from './routes/commits'
 import dashboard from './routes/dashboard'
 import designs from './routes/designs'
@@ -98,6 +99,7 @@ app.route('/api/v1/auth', auth)
 app.route('/api/v1/branch-items', branchItems)
 app.route('/api/v1/branches', branches)
 app.route('/api/v1/change-orders', changeOrders)
+app.route('/api/v1/cad-checkins', cadCheckins)
 app.route('/api/v1/commits', commits)
 app.route('/api/v1/dashboard', dashboard)
 app.route('/api/v1/designs', designs)

@@ -1578,9 +1578,16 @@ export class ItemRelationshipService {
       skipHistory?: boolean
       bypassEditGuard?: boolean
       replaceExisting?: boolean
+      /** Also clear these source/type pairs when their proposed BOM is empty. */
+      replaceExistingSources?: Array<{
+        sourceId: string
+        relationshipType: string
+        userId: string
+      }>
     },
   ): Promise<Array<typeof itemRelationships.$inferSelect>> {
-    if (relationships.length === 0) return []
+    const replacementSources = options?.replaceExistingSources ?? []
+    if (relationships.length === 0 && replacementSources.length === 0) return []
 
     const { ItemService } = await import('./ItemService')
 
@@ -1630,7 +1637,9 @@ export class ItemRelationshipService {
     // Apply that boundary before either the edit checks or a replacement
     // delete so direct API and import callers cannot create an uneditable
     // cross-design structure or erase the old one with an invalid rebuild.
-    await this.assertBomTargetScope(relationships, true)
+    if (relationships.length > 0) {
+      await this.assertBomTargetScope(relationships, true)
+    }
 
     // Edit-lock policy: every distinct source item must be editable by the
     // user adding relationships to it, plus the requirement end of any
@@ -1670,6 +1679,15 @@ export class ItemRelationshipService {
           await ItemService.requireContentEditable(targetItem, rel.userId)
         }
       }
+      // A complete CAD occurrence tree can intentionally leave a parent with
+      // no BOM children. Those sources still need the ordinary item edit lock
+      // before their existing BOM is cleared.
+      for (const source of replacementSources) {
+        const sourceItem = await ItemService.findById(source.sourceId)
+        if (sourceItem) {
+          await ItemService.requireContentEditable(sourceItem, source.userId)
+        }
+      }
     }
 
     // A cataloged type's ends are policed whether or not the edit guard is
@@ -1696,12 +1714,17 @@ export class ItemRelationshipService {
     try {
       inserted = await db.transaction(async (tx) => {
         const cleared: Array<typeof itemRelationships.$inferSelect> = []
-        if (options?.replaceExisting) {
+        if (options?.replaceExisting || replacementSources.length > 0) {
           const typesBySource = new Map<string, Set<string>>()
           for (const rel of relationships) {
             const types = typesBySource.get(rel.sourceId) ?? new Set<string>()
             types.add(rel.relationshipType)
             typesBySource.set(rel.sourceId, types)
+          }
+          for (const source of replacementSources) {
+            const types = typesBySource.get(source.sourceId) ?? new Set<string>()
+            types.add(source.relationshipType)
+            typesBySource.set(source.sourceId, types)
           }
 
           for (const [sourceId, types] of typesBySource) {
@@ -1719,29 +1742,32 @@ export class ItemRelationshipService {
           }
         }
 
-        const rows = await tx
-          .insert(itemRelationships)
-          .values(
-            relationships.map((r) => ({
-              sourceId: r.sourceId,
-              targetId: r.targetId,
-              relationshipType: r.relationshipType,
-              quantity: r.data?.quantity ?? null,
-              referenceDesignator: r.data?.referenceDesignator ?? null,
-              findNumber: r.data?.findNumber ?? null,
-              // Caller keys only: a reserved key in a line's metadata would
-              // otherwise land verbatim on any edge type that is not stamped.
-              metadata: stampInitialAffirmation(
-                userMetadataOf(r.data?.metadata),
-                r,
-                r.userId,
-              ),
-              option: r.data?.option ?? null,
-              targetMakeCode: r.data?.targetMakeCode ?? null,
-              createdBy: r.userId,
-            })),
-          )
-          .returning()
+        const rows =
+          relationships.length > 0
+            ? await tx
+                .insert(itemRelationships)
+                .values(
+                  relationships.map((r) => ({
+                    sourceId: r.sourceId,
+                    targetId: r.targetId,
+                    relationshipType: r.relationshipType,
+                    quantity: r.data?.quantity ?? null,
+                    referenceDesignator: r.data?.referenceDesignator ?? null,
+                    findNumber: r.data?.findNumber ?? null,
+                    // Caller keys only: a reserved key in a line's metadata would
+                    // otherwise land verbatim on any edge type that is not stamped.
+                    metadata: stampInitialAffirmation(
+                      userMetadataOf(r.data?.metadata),
+                      r,
+                      r.userId,
+                    ),
+                    option: r.data?.option ?? null,
+                    targetMakeCode: r.data?.targetMakeCode ?? null,
+                    createdBy: r.userId,
+                  })),
+                )
+                .returning()
+            : []
         await this.clearDesignationOfNestedTargets(rows, tx)
 
         // Edges written or replaced here move whatever a module derives
@@ -1760,7 +1786,8 @@ export class ItemRelationshipService {
             .where(inArray(items.id, [...targets]))
           await runRelationshipEffects(tx, type, {
             cause: 'link',
-            actorId: relationships[0]?.userId ?? null,
+            actorId:
+              relationships[0]?.userId ?? replacementSources[0]?.userId ?? null,
             sourceId: null,
             targetMasterIds: targetRows.map((row) => row.masterId),
           })
@@ -1770,9 +1797,14 @@ export class ItemRelationshipService {
         // a replacement cleared, then each edge written. An edge replaced by
         // an identical one is both, since it is a new row. This path used to
         // record nothing at all.
-        const actorBySource = new Map(
-          relationships.map((rel) => [rel.sourceId, rel.userId]),
-        )
+        const actorBySource = new Map([
+          ...relationships.map(
+            (rel) => [rel.sourceId, rel.userId] as const,
+          ),
+          ...replacementSources.map(
+            (source) => [source.sourceId, source.userId] as const,
+          ),
+        ])
         const actorByEdge = new Map(
           relationships.map((rel) => [
             `${rel.sourceId}:${rel.targetId}:${rel.relationshipType}`,
@@ -1932,6 +1964,9 @@ export class ItemRelationshipService {
     for (const rel of relationships) {
       uniqueItemIds.add(rel.sourceId)
       uniqueItemIds.add(rel.targetId)
+    }
+    for (const source of replacementSources) {
+      uniqueItemIds.add(source.sourceId)
     }
     for (const itemId of uniqueItemIds) {
       ThreadCacheService.invalidateForItem(itemId).catch((err) => {

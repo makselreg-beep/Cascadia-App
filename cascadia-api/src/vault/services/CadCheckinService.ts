@@ -103,10 +103,14 @@ function assertSessionLive(
     session.status === 'finalizing' &&
     session.updatedAt.getTime() > Date.now() - 30 * 60 * 1000
   ) {
-    throw new ConflictError('This CAD check-in session is already being finalized')
+    throw new ConflictError(
+      'This CAD check-in session is already being finalized',
+    )
   }
   if (!allowExpired && session.expiresAt.getTime() <= Date.now()) {
-    throw new ConflictError('CAD check-in session has expired; prepare a new session')
+    throw new ConflictError(
+      'CAD check-in session has expired; prepare a new session',
+    )
   }
 }
 
@@ -127,7 +131,10 @@ async function getSession(
 
 function activeOccurrenceIds(manifest: CadCheckinManifest): Set<string> {
   const byId = new Map(
-    manifest.occurrences.map((occurrence) => [occurrence.occurrenceId, occurrence]),
+    manifest.occurrences.map((occurrence) => [
+      occurrence.occurrenceId,
+      occurrence,
+    ]),
   )
   const cache = new Map<string, boolean>()
   const active = (id: string): boolean => {
@@ -154,7 +161,11 @@ function activeOccurrenceIds(manifest: CadCheckinManifest): Set<string> {
     return result
   }
   for (const occurrence of manifest.occurrences) active(occurrence.occurrenceId)
-  return new Set([...cache.entries()].filter(([, value]) => value).map(([id]) => id))
+  return new Set(
+    [...cache.entries()]
+      .filter(([, value]) => value)
+      .map(([id]) => id),
+  )
 }
 
 function bomParentMasters(manifest: CadCheckinManifest): string[] {
@@ -241,7 +252,10 @@ async function validateCheckout(
   userId: string,
   manifest: CadCheckinManifest,
 ) {
-  const { branch } = await requireBranchAccess(userId, manifest.checkout.branchId)
+  const { branch } = await requireBranchAccess(
+    userId,
+    manifest.checkout.branchId,
+  )
   if (branch.isArchived || branch.isLocked) {
     throw new ConflictError('The CAD check-in branch is locked or archived')
   }
@@ -283,7 +297,9 @@ async function validateCheckout(
     root.masterId !== manifest.checkout.rootItemMasterId ||
     root.itemType !== 'Part'
   ) {
-    throw new ConflictError('The checked-out root item no longer matches the manifest')
+    throw new ConflictError(
+      'The checked-out root item no longer matches the manifest',
+    )
   }
   await requireItemFileMutation(request, root.id, userId)
 
@@ -394,7 +410,11 @@ export class CadCheckinService {
   ) {
     await this.cleanupExpiredSessions()
     const manifest = cadCheckinManifestSchema.parse(input)
-    const { branch, checkout } = await validateCheckout(request, userId, manifest)
+    const { branch, checkout } = await validateCheckout(
+      request,
+      userId,
+      manifest,
+    )
 
     const scopeMasterIds = new Set([
       manifest.checkout.rootItemMasterId,
@@ -410,7 +430,8 @@ export class CadCheckinService {
       for (const entry of manifest.files) {
         if (!scopeMasterIds.has(entry.plmItemMasterId)) {
           throw new ValidationError(
-            'A CAD file owner must be the root Part or a mapped active component',
+            'A CAD file owner must be the root Part or a mapped active ' +
+              'component',
             [{ field: 'files', message: entry.clientFileId }],
           )
         }
@@ -425,7 +446,10 @@ export class CadCheckinService {
         if (!item) {
           throw new ConflictError(
             'A file owner is not present on the checked-out branch',
-            { clientFileId: entry.clientFileId, itemMasterId: entry.plmItemMasterId },
+            {
+              clientFileId: entry.clientFileId,
+              itemMasterId: entry.plmItemMasterId,
+            },
           )
         }
         if (entry.plmItemId && entry.plmItemId !== item.id) {
@@ -440,7 +464,9 @@ export class CadCheckinService {
         }
 
         let action: 'reuse' | 'upload' = 'upload'
-        let baseFile: Awaited<ReturnType<typeof FileService.getFileMetadata>> = null
+        let baseFile: Awaited<
+          ReturnType<typeof FileService.getFileMetadata>
+        > = null
         let lockAcquiredBySession = false
 
         if (entry.base) {
@@ -461,7 +487,8 @@ export class CadCheckinService {
           const owner = await ItemService.findById(baseFile.itemId)
           if (!owner || owner.masterId !== entry.plmItemMasterId) {
             throw new ValidationError(
-              'The base file does not belong to the PLM item named by the manifest',
+              'The base file does not belong to the PLM item named by the ' +
+                'manifest',
             )
           }
           await requireFileAccess(entry.base.fileId, userId)
@@ -553,7 +580,10 @@ export class CadCheckinService {
 
       const activeIds = activeOccurrenceIds(manifest)
       for (const occurrence of manifest.occurrences) {
-        if (!activeIds.has(occurrence.occurrenceId) || !occurrence.plmItemMasterId) {
+        if (
+          !activeIds.has(occurrence.occurrenceId) ||
+          !occurrence.plmItemMasterId
+        ) {
           continue
         }
         const mapped = parentItems.get(occurrence.plmItemMasterId)
@@ -634,8 +664,12 @@ export class CadCheckinService {
 
     const manifest = asManifest(session.manifest)
     const plan = session.filePlan as StoredFilePlan
-    const planned = plan.files.find((file) => file.clientFileId === clientFileId)
-    const entry = manifest.files.find((file) => file.clientFileId === clientFileId)
+    const planned = plan.files.find(
+      (file) => file.clientFileId === clientFileId,
+    )
+    const entry = manifest.files.find(
+      (file) => file.clientFileId === clientFileId,
+    )
     if (!planned || !entry || planned.action !== 'upload') {
       throw new NotFoundError('CAD check-in upload', clientFileId)
     }
@@ -644,13 +678,15 @@ export class CadCheckinService {
       throw new FileTooLargeError(MAX_CAD_FILE_BYTES, bytes.length)
     }
     if (bytes.length !== entry.sizeBytes) {
-      throw new ValidationError('Uploaded file size does not match the manifest', [
+      throw new ValidationError(
+        'Uploaded file size does not match the manifest', [
         { field: 'file', message: 'sizeBytes mismatch' },
       ])
     }
     const hash = generateFileHash(bytes)
     if (hash !== entry.sha256) {
-      throw new ValidationError('Uploaded file SHA-256 does not match the manifest', [
+      throw new ValidationError(
+        'Uploaded file SHA-256 does not match the manifest', [
         { field: 'file', message: 'sha256 mismatch' },
       ])
     }
@@ -667,7 +703,9 @@ export class CadCheckinService {
       .limit(1)
     if (existing) {
       if (existing.fileHash !== hash || existing.fileSize !== bytes.length) {
-        throw new ConflictError('A different upload already occupies this manifest file slot')
+        throw new ConflictError(
+          'A different upload already occupies this manifest file slot',
+        )
       }
       return {
         clientFileId,
@@ -679,7 +717,8 @@ export class CadCheckinService {
     }
 
     const storage = await FileService.getStorage()
-    const storagePath = 'cad-checkins/' + sessionId + '/' + randomUUID() + '.upload'
+    const storagePath =
+      'cad-checkins/' + sessionId + '/' + randomUUID() + '.upload'
     await storage.store(storagePath, bytes)
     try {
       const storedSize = await storage.getSize(storagePath)
@@ -710,8 +749,14 @@ export class CadCheckinService {
           )
           .limit(1)
         await storage.delete(storagePath)
-        if (!raced || raced.fileHash !== hash || raced.fileSize !== bytes.length) {
-          throw new ConflictError('A concurrent upload used a different payload')
+        if (
+          !raced ||
+          raced.fileHash !== hash ||
+          raced.fileSize !== bytes.length
+        ) {
+          throw new ConflictError(
+            'A concurrent upload used a different payload',
+          )
         }
         return {
           clientFileId,
@@ -735,7 +780,9 @@ export class CadCheckinService {
     }
   }
 
-  /** Apply verified files and the complete branch BOM, then record one Commit. */
+  /**
+   * Apply verified files and the complete branch BOM, then record one Commit.
+   */
   static async finalize(
     request: Request,
     sessionId: string,
@@ -764,7 +811,10 @@ export class CadCheckinService {
             eq(cadCheckinSessions.status, 'prepared'),
             and(
               eq(cadCheckinSessions.status, 'finalizing'),
-              lt(cadCheckinSessions.updatedAt, new Date(Date.now() - 30 * 60 * 1000)),
+              lt(
+                cadCheckinSessions.updatedAt,
+                new Date(Date.now() - 30 * 60 * 1000),
+              ),
             ),
           ),
         ),
@@ -780,7 +830,9 @@ export class CadCheckinService {
       const plan = session.filePlan as StoredFilePlan
       const { branch } = await validateCheckout(request, userId, manifest)
       if (branch.headCommitId !== session.baseCommitId) {
-        throw new ConflictError('The branch HEAD changed after CAD check-in prepare')
+        throw new ConflictError(
+          'The branch HEAD changed after CAD check-in prepare',
+        )
       }
 
       const proposed = buildCadBomManifest(manifest)
@@ -843,7 +895,8 @@ export class CadCheckinService {
           )
           .limit(1)
         if (!upload) {
-          throw new ValidationError('A required CAD file has not been uploaded', [
+          throw new ValidationError(
+            'A required CAD file has not been uploaded', [
             { field: 'files', message: file.clientFileId },
           ])
         }
@@ -857,23 +910,30 @@ export class CadCheckinService {
           upload.fileSize !== data.length ||
           upload.fileHash !== entry.sha256
         ) {
-          throw new ConflictError('A staged CAD file failed its final integrity check', {
+          throw new ConflictError(
+            'A staged CAD file failed its final integrity check', {
             clientFileId: file.clientFileId,
           })
         }
         staged.set(file.clientFileId, { storagePath: upload.storagePath, data })
       }
 
-      const parentItems = await resolveBranchItems(plan.bomParentMasterIds, branch.id)
+      const parentItems = await resolveBranchItems(
+        plan.bomParentMasterIds,
+        branch.id,
+      )
       for (const parent of parentItems.values()) {
         await requireItemFileMutation(request, parent.id, userId)
       }
       const currentBom = await currentBomForParents(parentItems, branch.id)
-      const isAtPreparedBom = diffCadBomLines(currentBom, plan.bomBefore).length === 0
-      const isAtAppliedBom = diffCadBomLines(currentBom, plan.bomAfter).length === 0
+      const isAtPreparedBom =
+        diffCadBomLines(currentBom, plan.bomBefore).length === 0
+      const isAtAppliedBom =
+        diffCadBomLines(currentBom, plan.bomAfter).length === 0
       if (!isAtPreparedBom && !isAtAppliedBom) {
         throw new ConflictError(
-          'The branch BOM changed after CAD check-in prepare; prepare a new session',
+          'The branch BOM changed after CAD check-in prepare; ' +
+            'prepare a new session',
         )
       }
       const bomChanges = plan.bomChanges
@@ -962,7 +1022,8 @@ export class CadCheckinService {
           })
         }
         if (!result) {
-          throw new ConflictError('A changed CAD file did not produce a new File Version', {
+          throw new ConflictError(
+            'A changed CAD file did not produce a new File Version', {
             clientFileId: planned.clientFileId,
           })
         }
@@ -980,7 +1041,10 @@ export class CadCheckinService {
           planned.baseFileId ? 'file_checked_in' : 'file_attached',
           'files',
           planned.baseFileId
-            ? { fileId: planned.baseFileId, fileVersion: planned.baseFileVersion }
+            ? {
+                fileId: planned.baseFileId,
+                fileVersion: planned.baseFileVersion,
+              }
             : null,
           {
             fileId: result.id,
@@ -997,8 +1061,12 @@ export class CadCheckinService {
         const file = await FileService.getFileMetadata(deletion.fileId)
         if (!file) continue
         if (!file.deletedAt) {
-          if (!file.isLatestVersion || file.fileVersion !== deletion.fileVersion) {
-            throw new ConflictError('An explicitly deleted file changed after prepare', {
+          if (
+            !file.isLatestVersion ||
+            file.fileVersion !== deletion.fileVersion
+          ) {
+            throw new ConflictError(
+              'An explicitly deleted file changed after prepare', {
               fileId: deletion.fileId,
             })
           }
@@ -1048,7 +1116,9 @@ export class CadCheckinService {
             )
           }
           if (source.itemType !== 'Part' || target.itemType !== 'Part') {
-            throw new ValidationError('CAD BOM relationships can connect Parts only')
+            throw new ValidationError(
+              'CAD BOM relationships can connect Parts only',
+            )
           }
           relationships.push({
             sourceId: source.id,
@@ -1060,7 +1130,9 @@ export class CadCheckinService {
               ...(line.referenceDesignator
                 ? { referenceDesignator: line.referenceDesignator }
                 : {}),
-              ...(line.findNumber !== null ? { findNumber: line.findNumber } : {}),
+              ...(line.findNumber !== null
+                ? { findNumber: line.findNumber }
+                : {}),
               ...(line.option ? { option: line.option } : {}),
               ...(line.targetMakeCode
                 ? { targetMakeCode: line.targetMakeCode }
@@ -1159,7 +1231,9 @@ export class CadCheckinService {
         success: true,
         commitId,
         checkoutReleased,
-        filesChanged: plan.files.filter((file) => file.action === 'upload').length,
+        filesChanged: plan.files.filter(
+          (file) => file.action === 'upload',
+        ).length,
         filesDeleted: plan.deletedFiles.length,
         bomChanges: bomChanges.length,
       }
@@ -1181,10 +1255,14 @@ export class CadCheckinService {
   static async abort(sessionId: string, userId: string) {
     const session = await getSession(sessionId, userId)
     if (session.status === 'finalized') {
-      throw new ConflictError('A finalized CAD check-in session cannot be aborted')
+      throw new ConflictError(
+        'A finalized CAD check-in session cannot be aborted',
+      )
     }
     if (session.status !== 'prepared') {
-      throw new ConflictError('Only a prepared CAD check-in session can be aborted')
+      throw new ConflictError(
+        'Only a prepared CAD check-in session can be aborted',
+      )
     }
 
     const plan = session.filePlan as StoredFilePlan
@@ -1194,7 +1272,8 @@ export class CadCheckinService {
       .where(eq(cadCheckinUploads.sessionId, sessionId))
     if (await hasAppliedContent(session, plan)) {
       throw new ConflictError(
-        'This session has already applied content; retry finalize instead of aborting',
+        'This session has already applied content; ' +
+          'retry finalize instead of aborting',
       )
     }
 
@@ -1209,17 +1288,23 @@ export class CadCheckinService {
       )
       .returning({ id: cadCheckinSessions.id })
     if (!aborted) {
-      throw new ConflictError('The CAD check-in session changed state; it was not aborted')
+      throw new ConflictError(
+        'The CAD check-in session changed state; it was not aborted',
+      )
     }
 
     const storage = await FileService.getStorage()
     await Promise.all(
-      uploads.map((upload) => storage.delete(upload.storagePath).catch(() => undefined)),
+      uploads.map((upload) =>
+        storage.delete(upload.storagePath).catch(() => undefined),
+      ),
     )
     await Promise.all(
       plan.files
         .filter((file) => file.lockAcquiredBySession && file.baseFileId)
-        .map((file) => FileService.checkInFile(file.baseFileId!, userId).catch(() => null)),
+        .map((file) =>
+          FileService.checkInFile(file.baseFileId!, userId).catch(() => null),
+        ),
     )
 
     return { success: true, status: 'aborted' }

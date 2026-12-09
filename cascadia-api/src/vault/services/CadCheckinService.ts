@@ -529,7 +529,11 @@ export class CadCheckinService {
             item.id,
             userId,
           )
-          await requireUploadBranchContext(access.item, access.branch, branch.id)
+          await requireUploadBranchContext(
+            access.item,
+            access.branch,
+            branch.id,
+          )
         }
 
         plannedFiles.push({
@@ -1025,7 +1029,11 @@ export class CadCheckinService {
             planned.itemId,
             userId,
           )
-          await requireUploadBranchContext(access.item, access.branch, branch.id)
+          await requireUploadBranchContext(
+            access.item,
+            access.branch,
+            branch.id,
+          )
         }
         const metadata: FileUploadMetadata = {
           originalFileName: entry.fileName,
@@ -1074,7 +1082,11 @@ export class CadCheckinService {
             planned.itemId,
             userId,
           )
-          await requireUploadBranchContext(access.item, access.branch, branch.id)
+          await requireUploadBranchContext(
+            access.item,
+            access.branch,
+            branch.id,
+          )
           result = await FileService.uploadFile({
             itemId: planned.itemId,
             branchId: branch.id,

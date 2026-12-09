@@ -286,6 +286,29 @@ async function validateCheckout(
   return { branch, checkout, root }
 }
 
+async function hasAppliedContent(
+  session: SessionRow,
+  plan: StoredFilePlan,
+): Promise<boolean> {
+  if (await hasAppliedFileWrite(session.id, plan)) return true
+
+  for (const deletion of plan.deletedFiles) {
+    const file = await FileService.getFileMetadata(deletion.fileId)
+    if (file?.deletedAt) return true
+  }
+
+  if (plan.bomChanges.length === 0) return false
+  const parents = await resolveBranchItems(
+    plan.bomParentMasterIds,
+    session.branchId,
+  )
+  const current = await currentBomForParents(parents, session.branchId)
+  return (
+    diffCadBomLines(current, plan.bomAfter).length === 0 &&
+    diffCadBomLines(current, plan.bomBefore).length > 0
+  )
+}
+
 export class CadCheckinService {
   /**
    * Reap a bounded number of expired prepared sessions on incoming prepare
@@ -325,7 +348,14 @@ export class CadCheckinService {
         .from(cadCheckinUploads)
         .where(eq(cadCheckinUploads.sessionId, session.id))
       // A partial finalize must remain resumable even after its nominal TTL.
-      if (await hasAppliedFileWrite(session.id, plan)) {
+      let hasApplied = false
+      try {
+        hasApplied = await hasAppliedContent(session as SessionRow, plan)
+      } catch {
+        // If the branch cannot be inspected safely, leave the session resumable.
+        continue
+      }
+      if (hasApplied) {
         await db
           .update(cadCheckinSessions)
           .set({ status: 'prepared', updatedAt: new Date() })
@@ -678,8 +708,8 @@ export class CadCheckinService {
       }
     }
     const priorPlan = session.filePlan as StoredFilePlan
-    const hasAppliedFile = await hasAppliedFileWrite(sessionId, priorPlan)
-    assertSessionLive(session, userId, hasAppliedFile)
+    const hasApplied = await hasAppliedContent(session, priorPlan)
+    assertSessionLive(session, userId, hasApplied)
 
     const [claimed] = await db
       .update(cadCheckinSessions)
@@ -1080,9 +1110,9 @@ export class CadCheckinService {
       .select()
       .from(cadCheckinUploads)
       .where(eq(cadCheckinUploads.sessionId, sessionId))
-    if (uploads.some((upload) => upload.appliedFileId)) {
+    if (await hasAppliedContent(session, plan)) {
       throw new ConflictError(
-        'This session has already applied file content; retry finalize instead of aborting',
+        'This session has already applied content; retry finalize instead of aborting',
       )
     }
 

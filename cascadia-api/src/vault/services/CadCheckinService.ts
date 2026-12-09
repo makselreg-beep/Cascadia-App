@@ -654,6 +654,9 @@ export class CadCheckinService {
       }
 
       const parentItems = await resolveBranchItems(plan.bomParentMasterIds, branch.id)
+      for (const parent of parentItems.values()) {
+        await requireItemFileMutation(request, parent.id, userId)
+      }
       const currentBom = await currentBomForParents(parentItems, branch.id)
       const bomChanges = diffCadBomLines(currentBom, proposed.lines)
 
@@ -701,6 +704,11 @@ export class CadCheckinService {
         const entry = manifest.files.find((file) => file.clientFileId === planned.clientFileId)!
         const upload = staged.get(planned.clientFileId)
         if (!upload) throw new ValidationError('Missing staged CAD file bytes')
+        if (planned.baseFileId) {
+          await requireFileMutation(request, planned.baseFileId, userId)
+        } else {
+          await requireItemFileMutation(request, planned.itemId, userId)
+        }
         const metadata: FileUploadMetadata = {
           originalFileName: entry.fileName,
           mimeType: entry.mimeType,
@@ -768,6 +776,7 @@ export class CadCheckinService {
             fileId: deletion.fileId,
           })
         }
+        await requireFileMutation(request, file.id, userId)
         await FileService.deleteFile(file.id, userId, { skipCommit: true })
         addFieldChange(
           deletion.itemId,

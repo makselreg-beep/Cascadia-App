@@ -112,6 +112,8 @@ export interface UploadFileOptions {
   uploadedBy: string
   maxSizeBytes?: number
   allowDuplicates?: boolean
+  /** Defer history commit creation to a compound operation. */
+  skipCommit?: boolean
   /** Designate this upload as the item's thumbnail (image files only) */
   isItemThumbnail?: boolean
   /** Null/omitted means common to every execution of the owning Part. */
@@ -334,6 +336,7 @@ export class FileService {
       uploadedBy,
       maxSizeBytes = 100 * 1024 * 1024, // 100MB default
       allowDuplicates = true, // Opt-in: set false to reject files with duplicate SHA-256 hashes per item
+      skipCommit = false,
       isItemThumbnail = false,
       applicability = null,
     } = options
@@ -573,7 +576,7 @@ export class FileService {
     }
 
     // Track file attachment in commit history
-    if (item.designId) {
+    if (item.designId && !skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(itemId)
@@ -1297,7 +1300,11 @@ export class FileService {
   /**
    * Delete a file (soft delete)
    */
-  static async deleteFile(fileId: string, userId: string): Promise<void> {
+  static async deleteFile(
+    fileId: string,
+    userId: string,
+    options: { skipCommit?: boolean } = {},
+  ): Promise<void> {
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
@@ -1350,7 +1357,7 @@ export class FileService {
     })
 
     // Track file removal in commit history
-    if (item?.designId) {
+    if (item?.designId && !options.skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(file.itemId)

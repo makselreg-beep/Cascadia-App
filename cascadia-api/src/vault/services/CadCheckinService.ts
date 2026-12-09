@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { randomUUID } from 'node:crypto'
-import { and, eq, lt, or } from 'drizzle-orm'
+import { and, eq, inArray, lt, or } from 'drizzle-orm'
 import {
   buildCadBomManifest,
   diffCadBomLines,
@@ -17,6 +17,7 @@ import {
   cadCheckinSessions,
   cadCheckinUploads,
   items,
+  vaultFiles,
 } from '@/db/schema'
 import {
   ConflictError,
@@ -62,6 +63,9 @@ interface StoredFilePlan {
   files: Array<PlannedFile>
   deletedFiles: Array<PlannedDeletion>
   bomParentMasterIds: Array<string>
+  bomBefore: Array<CadBomLine>
+  bomAfter: Array<CadBomLine>
+  bomChanges: ReturnType<typeof diffCadBomLines>
 }
 
 interface SessionRow {
@@ -182,6 +186,28 @@ async function resolveBranchItems(
   return resolved
 }
 
+async function hasAppliedFileWrite(
+  sessionId: string,
+  plan: StoredFilePlan,
+): Promise<boolean> {
+  const uploads = await db
+    .select()
+    .from(cadCheckinUploads)
+    .where(eq(cadCheckinUploads.sessionId, sessionId))
+  if (uploads.some((upload) => upload.appliedFileId)) return true
+
+  const targetIds = plan.files
+    .filter((file) => file.action === 'upload')
+    .map((file) => file.targetFileId)
+  if (targetIds.length === 0) return false
+  const rows = await db
+    .select({ id: vaultFiles.id })
+    .from(vaultFiles)
+    .where(inArray(vaultFiles.id, targetIds))
+    .limit(1)
+  return rows.length > 0
+}
+
 async function currentBomForParents(
   parentItems: Map<string, typeof items.$inferSelect>,
   branchId: string,
@@ -299,7 +325,7 @@ export class CadCheckinService {
         .from(cadCheckinUploads)
         .where(eq(cadCheckinUploads.sessionId, session.id))
       // A partial finalize must remain resumable even after its nominal TTL.
-      if (uploads.some((upload) => upload.appliedFileId)) {
+      if (await hasAppliedFileWrite(session.id, plan)) {
         await db
           .update(cadCheckinSessions)
           .set({ status: 'prepared', updatedAt: new Date() })
@@ -487,6 +513,9 @@ export class CadCheckinService {
             files: plannedFiles,
             deletedFiles: plannedDeletions,
             bomParentMasterIds: parentMasterIds,
+            bomBefore: current,
+            bomAfter: proposed.lines,
+            bomChanges,
           } satisfies StoredFilePlan,
           expiresAt,
         })
@@ -648,11 +677,8 @@ export class CadCheckinService {
         commitId: session.finalCommitId,
       }
     }
-    const priorUploads = await db
-      .select()
-      .from(cadCheckinUploads)
-      .where(eq(cadCheckinUploads.sessionId, sessionId))
-    const hasAppliedFile = priorUploads.some((upload) => upload.appliedFileId)
+    const priorPlan = session.filePlan as StoredFilePlan
+    const hasAppliedFile = await hasAppliedFileWrite(sessionId, priorPlan)
     assertSessionLive(session, userId, hasAppliedFile)
 
     const [claimed] = await db
@@ -743,7 +769,14 @@ export class CadCheckinService {
         await requireItemFileMutation(request, parent.id, userId)
       }
       const currentBom = await currentBomForParents(parentItems, branch.id)
-      const bomChanges = diffCadBomLines(currentBom, proposed.lines)
+      const isAtPreparedBom = diffCadBomLines(currentBom, plan.bomBefore).length === 0
+      const isAtAppliedBom = diffCadBomLines(currentBom, plan.bomAfter).length === 0
+      if (!isAtPreparedBom && !isAtAppliedBom) {
+        throw new ConflictError(
+          'The branch BOM changed after CAD check-in prepare; prepare a new session',
+        )
+      }
+      const bomChanges = plan.bomChanges
 
       const itemChanges = new Map<
         string,
@@ -882,7 +915,7 @@ export class CadCheckinService {
         )
       }
 
-      if (bomChanges.length > 0) {
+      if (bomChanges.length > 0 && !isAtAppliedBom) {
         const relationships: Array<{
           sourceId: string
           targetId: string
@@ -934,21 +967,23 @@ export class CadCheckinService {
           })),
         })
 
-        const proposedByParent = new Map<string, Array<CadBomLine>>()
-        for (const line of proposed.lines) {
-          const rows = proposedByParent.get(line.parentMasterId) ?? []
+      }
+      if (bomChanges.length > 0) {
+        const beforeByParent = new Map<string, Array<CadBomLine>>()
+        for (const line of plan.bomBefore) {
+          const rows = beforeByParent.get(line.parentMasterId) ?? []
           rows.push(line)
-          proposedByParent.set(line.parentMasterId, rows)
+          beforeByParent.set(line.parentMasterId, rows)
         }
-        const currentByParent = new Map<string, Array<CadBomLine>>()
-        for (const line of currentBom) {
-          const rows = currentByParent.get(line.parentMasterId) ?? []
+        const afterByParent = new Map<string, Array<CadBomLine>>()
+        for (const line of plan.bomAfter) {
+          const rows = afterByParent.get(line.parentMasterId) ?? []
           rows.push(line)
-          currentByParent.set(line.parentMasterId, rows)
+          afterByParent.set(line.parentMasterId, rows)
         }
         for (const [masterId, parent] of parentItems) {
-          const before = currentByParent.get(masterId) ?? []
-          const after = proposedByParent.get(masterId) ?? []
+          const before = beforeByParent.get(masterId) ?? []
+          const after = afterByParent.get(masterId) ?? []
           if (diffCadBomLines(before, after).length === 0) continue
           addFieldChange(
             parent.id,

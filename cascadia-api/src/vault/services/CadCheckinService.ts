@@ -7,17 +7,17 @@ import {
   buildCadBomManifest,
   diffCadBomLines,
 } from '@cascadia/commons/vault/cad-checkin-diff'
-import {
-  cadCheckinManifestSchema,
-  type CadCheckinManifest,
-} from '@cascadia/commons/vault/cad-checkin'
+import { cadCheckinManifestSchema } from '@cascadia/commons/vault/cad-checkin'
+import type { CadCheckinManifest } from '@cascadia/commons/vault/cad-checkin'
+import type { CadBomLine } from '@cascadia/commons/vault/cad-checkin-diff'
+import type { FileUploadMetadata } from '@/vault/storage'
 import { db } from '@/db'
 import {
   branchItems,
   cadCheckinSessions,
   cadCheckinUploads,
-  items,
   itemRelationships,
+  items,
   vaultFiles,
 } from '@/db/schema'
 import {
@@ -33,17 +33,12 @@ import {
   requireUploadBranchContext,
 } from '@/vault/file-mutation-policy'
 import { FileService } from '@/vault/services/FileService'
-import {
-  ItemRelationshipService,
-} from '@/items/services/ItemRelationshipService'
 import { ItemService } from '@/items/services/ItemService'
 import { BranchService } from '@/services/BranchService'
 import { CheckoutService } from '@/services/CheckoutService'
 import { CommitService } from '@/services/CommitService'
 import { VersionResolver } from '@/services/VersionResolver'
 import { generateFileHash } from '@/vault/utils'
-import type { CadBomLine } from '@cascadia/commons/vault/cad-checkin-diff'
-import type { FileUploadMetadata } from '@/vault/storage'
 
 const MAX_CAD_FILE_BYTES = 100 * 1024 * 1024
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000
@@ -132,21 +127,20 @@ async function getSession(
   if (!session || session.createdBy !== userId) {
     throw new NotFoundError('CAD check-in session', sessionId)
   }
-  return session as SessionRow
+  return session
 }
 
 function activeOccurrenceIds(manifest: CadCheckinManifest): Set<string> {
   const byId = new Map(
-    manifest.occurrences.map((occurrence) => [
-      occurrence.occurrenceId,
-      occurrence,
-    ] as const),
+    manifest.occurrences.map(
+      (occurrence) => [occurrence.occurrenceId, occurrence] as const,
+    ),
   )
   const cache = new Map<string, boolean>()
   const active = (id: string): boolean => {
     const known = cache.get(id)
     if (known !== undefined) return known
-    const chain: string[] = []
+    const chain: Array<string> = []
     let current = byId.get(id)
     let result = true
     while (current) {
@@ -168,25 +162,44 @@ function activeOccurrenceIds(manifest: CadCheckinManifest): Set<string> {
   }
   for (const occurrence of manifest.occurrences) active(occurrence.occurrenceId)
   return new Set(
-    [...cache.entries()]
-      .filter(([, value]) => value)
-      .map(([id]) => id),
+    [...cache.entries()].filter(([, value]) => value).map(([id]) => id),
   )
 }
 
-function bomParentMasters(manifest: CadCheckinManifest): string[] {
+function bomParentMasters(manifest: CadCheckinManifest): Array<string> {
   const active = activeOccurrenceIds(manifest)
-  const masters = new Set<string>([manifest.checkout.rootItemMasterId])
+  const masters = new Set<string>()
+  if (
+    manifest.rootBomState === undefined ||
+    manifest.rootBomState === 'assembly_complete'
+  ) {
+    masters.add(manifest.checkout.rootItemMasterId)
+  }
   for (const occurrence of manifest.occurrences) {
-    if (active.has(occurrence.occurrenceId) && occurrence.plmItemMasterId) {
+    if (
+      active.has(occurrence.occurrenceId) &&
+      occurrence.plmItemMasterId &&
+      (occurrence.bomState === undefined ||
+        occurrence.bomState === 'assembly_complete')
+    ) {
       masters.add(occurrence.plmItemMasterId)
     }
   }
   return [...masters].sort()
 }
 
+function refuseBomWrites(changes: ReturnType<typeof diffCadBomLines>): void {
+  if (changes.length > 0) {
+    throw new ConflictError(
+      'CAD check-in cannot modify BOM in this release. ' +
+        'Completeness must be declared explicitly and BOM writes require server support. ' +
+        'Update the BOM separately before retrying.',
+    )
+  }
+}
+
 async function resolveBranchItems(
-  masterIds: string[],
+  masterIds: Array<string>,
   branchId: string,
 ): Promise<Map<string, typeof items.$inferSelect>> {
   const branchResult = await VersionResolver.getBranchItems(branchId)
@@ -337,40 +350,42 @@ async function currentBomForParents(
       ),
   )
 
-  const resolved = relationships.map((relationship) => {
-    const parent = parentById.get(relationship.sourceId)
-    if (!parent) return null
-    const mainBranch = parent.designId
-      ? mainBranchByDesign.get(parent.designId)
-      : undefined
-    const mainItemId = mainBranch
-      ? mainParentByKey.get(mainBranch.id + ':' + parent.masterId)
-      : undefined
-    const hasBranchSource =
-      Boolean(mainBranch) &&
-      branchId !== mainBranch!.id &&
-      Boolean(mainItemId) &&
-      mainItemId !== parent.id
-    const targetMasterId = targetById.get(relationship.targetId)?.masterId
-    const branchTargetId = targetMasterId
-      ? branchTargetByMaster.get(targetMasterId)
-      : undefined
-    return {
-      relationship,
-      parent,
-      targetId: hasBranchSource
-        ? branchTargetId ?? relationship.targetId
-        : relationship.targetId,
-    }
-  }).filter(
-    (
-      row,
-    ): row is {
-      relationship: (typeof relationships)[number]
-      parent: (typeof parents)[number]
-      targetId: string
-    } => row !== null,
-  )
+  const resolved = relationships
+    .map((relationship) => {
+      const parent = parentById.get(relationship.sourceId)
+      if (!parent) return null
+      const mainBranch = parent.designId
+        ? mainBranchByDesign.get(parent.designId)
+        : undefined
+      const mainItemId = mainBranch
+        ? mainParentByKey.get(mainBranch.id + ':' + parent.masterId)
+        : undefined
+      const hasBranchSource =
+        Boolean(mainBranch) &&
+        branchId !== mainBranch!.id &&
+        Boolean(mainItemId) &&
+        mainItemId !== parent.id
+      const targetMasterId = targetById.get(relationship.targetId)?.masterId
+      const branchTargetId = targetMasterId
+        ? branchTargetByMaster.get(targetMasterId)
+        : undefined
+      return {
+        relationship,
+        parent,
+        targetId: hasBranchSource
+          ? (branchTargetId ?? relationship.targetId)
+          : relationship.targetId,
+      }
+    })
+    .filter(
+      (
+        row,
+      ): row is {
+        relationship: (typeof relationships)[number]
+        parent: (typeof parents)[number]
+        targetId: string
+      } => row !== null,
+    )
 
   const resolvedTargetIds = [...new Set(resolved.map((row) => row.targetId))]
   const resolvedTargets = await db
@@ -413,6 +428,7 @@ async function validateCheckout(
     userId,
     manifest.checkout.branchId,
   )
+  assertCadWorkingBranch(branch)
   if (branch.isArchived || branch.isLocked) {
     throw new ConflictError('The CAD check-in branch is locked or archived')
   }
@@ -464,6 +480,14 @@ async function validateCheckout(
   })
 
   return { branch, checkout, root }
+}
+
+function assertCadWorkingBranch(branch: { branchType: string }): void {
+  if (branch.branchType === 'main') {
+    throw new ConflictError(
+      'CAD check-in requires a working branch; main is not supported',
+    )
+  }
 }
 
 async function hasAppliedContent(
@@ -548,7 +572,7 @@ export class CadCheckinService {
       // A partial finalize must remain resumable even after its nominal TTL.
       let hasApplied = false
       try {
-        hasApplied = await hasAppliedContent(session as SessionRow, plan)
+        hasApplied = await hasAppliedContent(session, plan)
       } catch {
         // If the branch cannot be inspected safely, leave the session resumable.
         await db
@@ -585,12 +609,7 @@ export class CadCheckinService {
    * Validate a complete CAD manifest, reserve changed base files, and return
    * a server-owned file/BOM plan. No uploaded bytes are accepted in this phase.
    */
-  static async prepare(
-    request: Request,
-    userId: string,
-    input: unknown,
-  ) {
-    await this.cleanupExpiredSessions()
+  static async prepare(request: Request, userId: string, input: unknown) {
     const manifest = cadCheckinManifestSchema.parse(input)
     const { branch, checkout } = await validateCheckout(
       request,
@@ -613,6 +632,34 @@ export class CadCheckinService {
         [...scopeMasterIds],
         branch.id,
       )
+      const parentMasterIds = bomParentMasters(manifest)
+      const parentItems = new Map(
+        parentMasterIds.map((masterId) => [
+          masterId,
+          scopeItems.get(masterId)!,
+        ]),
+      )
+      for (const occurrence of manifest.occurrences) {
+        if (!occurrence.plmItemMasterId) continue
+        const mapped = scopeItems.get(occurrence.plmItemMasterId)
+        if (!mapped || mapped.itemType !== 'Part') {
+          throw new ValidationError(
+            'Every CAD occurrence mapping must resolve to a Part',
+            [{ field: 'occurrences', message: occurrence.occurrenceId }],
+          )
+        }
+      }
+
+      const proposed = buildCadBomManifest(manifest)
+      const current = await currentBomForParents(parentItems, branch.id)
+      const proposedBom = proposed.lines.filter((line) =>
+        parentItems.has(line.parentMasterId),
+      )
+      const bomChanges = diffCadBomLines(current, proposedBom)
+      refuseBomWrites(bomChanges)
+
+      await this.cleanupExpiredSessions()
+
       for (const entry of manifest.files) {
         if (!scopeMasterIds.has(entry.plmItemMasterId)) {
           throw new ValidationError(
@@ -647,9 +694,8 @@ export class CadCheckinService {
         }
 
         let action: 'reuse' | 'upload' = 'upload'
-        let baseFile: Awaited<
-          ReturnType<typeof FileService.getFileMetadata>
-        > = null
+        let baseFile: Awaited<ReturnType<typeof FileService.getFileMetadata>> =
+          null
         let lockAcquiredBySession = false
 
         if (entry.base) {
@@ -684,10 +730,7 @@ export class CadCheckinService {
             action = 'reuse'
           } else {
             await requireFileMutation(request, entry.base.fileId, userId)
-            if (
-              !baseFile.isCheckedOut ||
-              baseFile.checkedOutBy !== userId
-            ) {
+            if (!baseFile.isCheckedOut || baseFile.checkedOutBy !== userId) {
               // FileService handles expired foreign locks with its normal
               // compare-and-set checkout path; a live foreign lock is refused.
               await FileService.checkOutFile(baseFile.id, userId)
@@ -696,11 +739,7 @@ export class CadCheckinService {
             }
           }
         } else {
-          const access = await requireItemFileMutation(
-            request,
-            item.id,
-            userId,
-          )
+          const access = await requireItemFileMutation(request, item.id, userId)
           await requireUploadBranchContext(
             access.item,
             access.branch,
@@ -739,9 +778,12 @@ export class CadCheckinService {
         }
         const owner = await ItemService.findById(file.itemId)
         if (!owner) throw new NotFoundError('Item', file.itemId)
-        if (!scopeMasterIds.has(owner.masterId)) {
+        if (
+          scopeItems.get(owner.masterId)?.id !== file.itemId ||
+          file.branchId !== branch.id
+        ) {
           throw new ValidationError(
-            'An explicitly deleted file must belong to the CAD assembly scope',
+            'An explicitly deleted file must belong to a current item in the CAD session branch',
             [{ field: 'deletedFiles', message: deleted.fileId }],
           )
         }
@@ -758,40 +800,6 @@ export class CadCheckinService {
           itemId: file.itemId,
         })
       }
-
-      const parentMasterIds = bomParentMasters(manifest)
-      const parentItems = new Map(
-        parentMasterIds.map((masterId) => [
-          masterId,
-          scopeItems.get(masterId)!,
-        ]),
-      )
-      // Every parent whose BOM may be replaced must independently satisfy
-      // the same item access, RBAC and working-branch edit-lock policy.
-      for (const parent of parentItems.values()) {
-        if (parent.itemType !== 'Part') {
-          throw new ValidationError(
-            'Every mapped CAD BOM component must resolve to a Part',
-            [{ field: 'occurrences', message: parent.itemNumber }],
-          )
-        }
-        await requireItemFileMutation(request, parent.id, userId)
-      }
-
-      for (const occurrence of manifest.occurrences) {
-        if (!occurrence.plmItemMasterId) continue
-        const mapped = scopeItems.get(occurrence.plmItemMasterId)
-        if (!mapped || mapped.itemType !== 'Part') {
-          throw new ValidationError(
-            'Every CAD occurrence mapping must resolve to a Part',
-            [{ field: 'occurrences', message: occurrence.occurrenceId }],
-          )
-        }
-      }
-
-      const proposed = buildCadBomManifest(manifest)
-      const current = await currentBomForParents(parentItems, branch.id)
-      const bomChanges = diffCadBomLines(current, proposed.lines)
 
       const expiresAt = new Date(now.getTime() + SESSION_TTL_MS)
       const [session] = await db
@@ -810,7 +818,7 @@ export class CadCheckinService {
             deletedFiles: plannedDeletions,
             bomParentMasterIds: parentMasterIds,
             bomBefore: current,
-            bomAfter: proposed.lines,
+            bomAfter: proposedBom,
             bomChanges,
           } satisfies StoredFilePlan,
           expiresAt,
@@ -855,6 +863,8 @@ export class CadCheckinService {
     if (session.status !== 'prepared') {
       throw new ConflictError('CAD check-in session is not accepting uploads')
     }
+    const { branch } = await requireBranchAccess(userId, session.branchId)
+    assertCadWorkingBranch(branch)
 
     const manifest = asManifest(session.manifest)
     const plan = session.filePlan as StoredFilePlan
@@ -873,16 +883,16 @@ export class CadCheckinService {
     }
     if (bytes.length !== entry.sizeBytes) {
       throw new ValidationError(
-        'Uploaded file size does not match the manifest', [
-        { field: 'file', message: 'sizeBytes mismatch' },
-      ])
+        'Uploaded file size does not match the manifest',
+        [{ field: 'file', message: 'sizeBytes mismatch' }],
+      )
     }
     const hash = generateFileHash(bytes)
     if (hash !== entry.sha256) {
       throw new ValidationError(
-        'Uploaded file SHA-256 does not match the manifest', [
-        { field: 'file', message: 'sha256 mismatch' },
-      ])
+        'Uploaded file SHA-256 does not match the manifest',
+        [{ field: 'file', message: 'sha256 mismatch' }],
+      )
     }
 
     const [existing] = await db
@@ -977,13 +987,11 @@ export class CadCheckinService {
   /**
    * Apply verified files and the complete branch BOM, then record one Commit.
    */
-  static async finalize(
-    request: Request,
-    sessionId: string,
-    userId: string,
-  ) {
+  static async finalize(request: Request, sessionId: string, userId: string) {
     let session = await getSession(sessionId, userId)
     if (session.status === 'finalized') {
+      const { branch } = await requireBranchAccess(userId, session.branchId)
+      assertCadWorkingBranch(branch)
       // A prior finalize may have committed the session but failed while
       // releasing the root checkout. Retry that release only when the lock
       // still belongs to this session: a later checkout by the same user must
@@ -1037,6 +1045,7 @@ export class CadCheckinService {
       }
     }
     const priorPlan = session.filePlan as StoredFilePlan
+    refuseBomWrites(priorPlan.bomChanges)
     const hasApplied = await hasAppliedContent(session, priorPlan)
     assertSessionLive(session, userId, hasApplied)
 
@@ -1065,7 +1074,7 @@ export class CadCheckinService {
         'This CAD check-in session is already being finalized',
       )
     }
-    session = claimed as SessionRow
+    session = claimed
 
     try {
       const manifest = asManifest(session.manifest)
@@ -1117,7 +1126,7 @@ export class CadCheckinService {
           current.deletedAt ||
           !current.isLatestVersion ||
           current.fileVersion !== entry.base?.fileVersion ||
-          current.fileHash !== entry.base?.sha256
+          current.fileHash !== entry.base.sha256
         ) {
           throw new ConflictError(
             'A reused File Version changed after CAD check-in prepare',
@@ -1143,9 +1152,9 @@ export class CadCheckinService {
           .limit(1)
         if (!upload) {
           throw new ValidationError(
-            'A required CAD file has not been uploaded', [
-            { field: 'files', message: file.clientFileId },
-          ])
+            'A required CAD file has not been uploaded',
+            [{ field: 'files', message: file.clientFileId }],
+          )
         }
         const data = await storage.retrieve(upload.storagePath)
         const entry = manifest.files.find(
@@ -1158,9 +1167,11 @@ export class CadCheckinService {
           upload.fileHash !== entry.sha256
         ) {
           throw new ConflictError(
-            'A staged CAD file failed its final integrity check', {
-            clientFileId: file.clientFileId,
-          })
+            'A staged CAD file failed its final integrity check',
+            {
+              clientFileId: file.clientFileId,
+            },
+          )
         }
         staged.set(file.clientFileId, { storagePath: upload.storagePath, data })
       }
@@ -1174,32 +1185,41 @@ export class CadCheckinService {
         ]),
       ]
       const scopeItems = await resolveBranchItems(scopeMasterIds, branch.id)
+      const comparisonParents = bomParentMasters(manifest)
       const parentItems = new Map(
-        plan.bomParentMasterIds.map((masterId) => [
+        comparisonParents.map((masterId) => [
           masterId,
           scopeItems.get(masterId)!,
         ]),
       )
-      for (const parent of parentItems.values()) {
-        await requireItemFileMutation(request, parent.id, userId, {
-          requireEditable: false,
-        })
-      }
       const currentBom = await currentBomForParents(parentItems, branch.id)
-      const isAtPreparedBom =
-        diffCadBomLines(currentBom, plan.bomBefore).length === 0
-      const isAtAppliedBom =
-        diffCadBomLines(currentBom, plan.bomAfter).length === 0
-      if (!isAtPreparedBom && !isAtAppliedBom) {
-        throw new ConflictError(
-          'The branch BOM changed after CAD check-in prepare; ' +
-            'prepare a new session',
+      refuseBomWrites(
+        diffCadBomLines(
+          currentBom,
+          proposed.lines.filter((line) => parentItems.has(line.parentMasterId)),
+        ),
+      )
+      for (const deletion of plan.deletedFiles) {
+        const { file, item } = await requireFileMutation(
+          request,
+          deletion.fileId,
+          userId,
         )
-      }
-      const bomChanges = plan.bomChanges
-      if (bomChanges.length > 0 && !isAtAppliedBom) {
-        for (const parent of parentItems.values()) {
-          await requireItemFileMutation(request, parent.id, userId)
+        if (
+          scopeItems.get(item.masterId)?.id !== deletion.itemId ||
+          file.itemId !== deletion.itemId ||
+          file.branchId !== branch.id ||
+          file.fileVersion !== deletion.fileVersion ||
+          file.deletedAt ||
+          !file.isLatestVersion ||
+          file.isCheckedOut
+        ) {
+          throw new ConflictError(
+            'The CAD tombstone no longer matches an unlocked current File Version',
+            {
+              fileId: deletion.fileId,
+            },
+          )
         }
       }
 
@@ -1348,128 +1368,45 @@ export class CadCheckinService {
         )
       }
 
-      for (const deletion of plan.deletedFiles) {
-        const file = await FileService.getFileMetadata(deletion.fileId)
-        if (!file) continue
-        if (!file.deletedAt) {
-          if (
-            !file.isLatestVersion ||
-            file.fileVersion !== deletion.fileVersion
-          ) {
-            throw new ConflictError(
-              'An explicitly deleted file changed after prepare', {
-              fileId: deletion.fileId,
-            })
-          }
-          await requireFileMutation(request, file.id, userId)
-          await FileService.deleteFile(file.id, userId, { skipCommit: true })
-        }
-        // A retry after the soft-delete but before Commit creation must still
-        // include the deletion in the consolidated history entry.
-        addFieldChange(
-          deletion.itemId,
-          'file_removed',
-          'files',
-          {
-            fileId: file.id,
-            fileName: file.originalFileName,
-            fileVersion: file.fileVersion,
-            fileHash: file.fileHash,
-          },
-          null,
-          'attribute',
-        )
-      }
-
-      if (bomChanges.length > 0 && !isAtAppliedBom) {
-        const relationships: Array<{
-          sourceId: string
-          targetId: string
-          relationshipType: string
-          userId: string
-          data: {
-            quantity: string
-            referenceDesignator?: string
-            findNumber?: number
-            option?: CadBomLine['option']
-            targetMakeCode?: string
-          }
-        }> = []
-        for (const line of proposed.lines) {
-          const source = parentItems.get(line.parentMasterId)
-          const target = scopeItems.get(line.childMasterId)
-          if (!source || !target) {
-            throw new ConflictError(
-              'A proposed BOM item is no longer available on the branch',
-            )
-          }
-          if (source.itemType !== 'Part' || target.itemType !== 'Part') {
-            throw new ValidationError(
-              'CAD BOM relationships can connect Parts only',
-            )
-          }
-          relationships.push({
-            sourceId: source.id,
-            targetId: target.id,
-            relationshipType: 'BOM',
-            userId,
-            data: {
-              quantity: String(line.quantity),
-              ...(line.referenceDesignator
-                ? { referenceDesignator: line.referenceDesignator }
-                : {}),
-              ...(line.findNumber !== null
-                ? { findNumber: line.findNumber }
-                : {}),
-              ...(line.option ? { option: line.option } : {}),
-              ...(line.targetMakeCode
-                ? { targetMakeCode: line.targetMakeCode }
-                : {}),
-            },
-          })
-        }
-
-        await ItemRelationshipService.addRelationshipBatch(relationships, {
-          skipHistory: true,
-          replaceExisting: true,
-          replaceExistingSources: [...parentItems.values()].map((parent) => ({
-            sourceId: parent.id,
-            relationshipType: 'BOM',
-            userId,
-          })),
-        })
-
-      }
-      if (bomChanges.length > 0) {
-        const beforeByParent = new Map<string, Array<CadBomLine>>()
-        for (const line of plan.bomBefore) {
-          const rows = beforeByParent.get(line.parentMasterId) ?? []
-          rows.push(line)
-          beforeByParent.set(line.parentMasterId, rows)
-        }
-        const afterByParent = new Map<string, Array<CadBomLine>>()
-        for (const line of plan.bomAfter) {
-          const rows = afterByParent.get(line.parentMasterId) ?? []
-          rows.push(line)
-          afterByParent.set(line.parentMasterId, rows)
-        }
-        for (const [masterId, parent] of parentItems) {
-          const before = beforeByParent.get(masterId) ?? []
-          const after = afterByParent.get(masterId) ?? []
-          if (diffCadBomLines(before, after).length === 0) continue
-          addFieldChange(
-            parent.id,
-            'bom_synchronized',
-            'relationships.BOM',
-            before,
-            after,
-            'relationship',
-          )
-        }
-      }
-
       let commitId: string | null = null
       await db.transaction(async (tx) => {
+        if (plan.deletedFiles.length > 0) {
+          const lockedBranch = await BranchService.getByIdForUpdate(
+            branch.id,
+            tx,
+          )
+          if (
+            !lockedBranch ||
+            lockedBranch.branchType === 'main' ||
+            lockedBranch.isArchived ||
+            lockedBranch.isLocked ||
+            lockedBranch.headCommitId !== session.baseCommitId
+          ) {
+            throw new ConflictError(
+              'The CAD check-in branch changed before file deletion',
+            )
+          }
+        }
+        for (const deletion of plan.deletedFiles) {
+          const file = await FileService.deleteCadFile(
+            tx,
+            { ...deletion, branchId: branch.id },
+            userId,
+          )
+          addFieldChange(
+            deletion.itemId,
+            'file_removed',
+            'files',
+            {
+              fileId: file.id,
+              fileName: file.originalFileName,
+              fileVersion: file.fileVersion,
+              fileHash: file.fileHash,
+            },
+            null,
+            'attribute',
+          )
+        }
         if (itemChanges.size > 0) {
           const commit = await CommitService.create(
             {
@@ -1519,11 +1456,10 @@ export class CadCheckinService {
         success: true,
         commitId,
         checkoutReleased,
-        filesChanged: plan.files.filter(
-          (file) => file.action === 'upload',
-        ).length,
+        filesChanged: plan.files.filter((file) => file.action === 'upload')
+          .length,
         filesDeleted: plan.deletedFiles.length,
-        bomChanges: bomChanges.length,
+        bomChanges: 0,
       }
     } catch (error) {
       await db

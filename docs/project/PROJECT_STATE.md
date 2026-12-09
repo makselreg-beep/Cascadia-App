@@ -1,6 +1,12 @@
 # Project state
 
-Last reconciled: 2026-12-09
+Last reconciled: 2026-12-10
+
+The P0 protective restrictions are recorded in this commit, based on the synchronized
+fork snapshot `178cca8831fc907f3be8ad365b3446af0ddffbec`. CAD Check-in now
+rejects `main`, blocks BOM writes pending shared writer serialization, and
+binds tombstones to an exact branch item and current file version. No migration
+is required for this slice. See the development log for validation.
 
 The project continuity documents and root agent instructions were added in commits through `e79cd68`. PR #1 description now links to the handover entry point.  
 Repository: `makselreg-beep/Cascadia-App`  
@@ -11,7 +17,7 @@ Local working directory reported by owner: `C:\PLM\cascadia-plm3-source`
 | Field | Value |
 |---|---|
 | Working branch | `feature/cad-checkin-sync` |
-| Recorded HEAD | `db8899d217d1edff0a0e480d6ab042f7ef8c0d3e` |
+| Verified base for P0 protections | `178cca8831fc907f3be8ad365b3446af0ddffbec` |
 | Fork remote | `fork` → `https://github.com/makselreg-beep/Cascadia-App` |
 | Active PR | [#1 — Draft: CAD check-in synchronization API and BOM sync](https://github.com/makselreg-beep/Cascadia-App/pull/1) |
 | PR base | `abelle/pdm-server` |
@@ -37,7 +43,7 @@ Always re-check the current branch and HEAD before acting; this record is a hand
 | `npm run typecheck` | `cd5f0b4` | Passed | All projects passed after SessionRow type fix |
 | `npm run db:check-migrations` | `cd5f0b4` | Not run to completion | Script stopped because `MIGRATED_DATABASE_URL` and `PUSHED_DATABASE_URL` were not set |
 | Targeted Vitest command | `2844d67` | Failed before useful test execution | Supplied file filters did not resolve as expected; Vitest bootstrap also reported missing `DATABASE_URL` |
-| CAD Check-in service integration tests | current branch | Not present/verified | No dedicated `CadCheckinService.test.ts` was found in the branch tree during review |
+| CAD Check-in regressions | P0 protective restrictions | 30 tests passed without PostgreSQL | Mocked service and commons suites. PostgreSQL tombstone race and full CAD integration tests still require validation |
 | Runtime deployment | — | Unverified | No successful application startup or browser login recorded |
 
 The first typecheck at `2844d67` passed before the retry-release hardening's missing type field was found. Commit `cd5f0b4` added `createdAt` to `SessionRow`; strict typecheck then passed.

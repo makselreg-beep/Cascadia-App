@@ -58,6 +58,27 @@ function manifest() {
 }
 
 describe('cadCheckinManifestSchema', () => {
+  it.each(['leaf', 'assembly_partial', 'assembly_complete'])(
+    'represents %s explicitly for an empty root',
+    (rootBomState) => {
+      const result = cadCheckinManifestSchema.parse({
+        ...manifest(),
+        occurrences: [],
+        rootBomState,
+      })
+      expect(result.rootBomState).toBe(rootBomState)
+    },
+  )
+
+  it('rejects components under a root declared as a leaf', () => {
+    expect(
+      cadCheckinManifestSchema.safeParse({
+        ...manifest(),
+        rootBomState: 'leaf',
+      }).success,
+    ).toBe(false)
+  })
+
   it('accepts a mapped assembly manifest with file and occurrence identity', () => {
     const parsed = cadCheckinManifestSchema.safeParse(manifest())
     expect(parsed.success).toBe(true)
@@ -78,8 +99,16 @@ describe('cadCheckinManifestSchema', () => {
     const parsed = cadCheckinManifestSchema.safeParse(input)
     expect(parsed.success).toBe(false)
     if (!parsed.success) {
-      expect(parsed.error.issues.some((issue) => issue.path.includes('clientFileId'))).toBe(true)
-      expect(parsed.error.issues.some((issue) => issue.path.includes('relativePath'))).toBe(true)
+      expect(
+        parsed.error.issues.some((issue) =>
+          issue.path.includes('clientFileId'),
+        ),
+      ).toBe(true)
+      expect(
+        parsed.error.issues.some((issue) =>
+          issue.path.includes('relativePath'),
+        ),
+      ).toBe(true)
     }
   })
 
@@ -95,7 +124,11 @@ describe('cadCheckinManifestSchema', () => {
     const parsed = cadCheckinManifestSchema.safeParse(input)
     expect(parsed.success).toBe(false)
     if (!parsed.success) {
-      expect(parsed.error.issues.some((issue) => issue.path.includes('parentOccurrenceId'))).toBe(true)
+      expect(
+        parsed.error.issues.some((issue) =>
+          issue.path.includes('parentOccurrenceId'),
+        ),
+      ).toBe(true)
     }
   })
 
@@ -118,7 +151,9 @@ describe('cadCheckinManifestSchema', () => {
     const parsed = cadCheckinManifestSchema.safeParse(input)
     expect(parsed.success).toBe(false)
     if (!parsed.success) {
-      expect(parsed.error.issues.some((issue) => issue.message.includes('cycles'))).toBe(true)
+      expect(
+        parsed.error.issues.some((issue) => issue.message.includes('cycles')),
+      ).toBe(true)
     }
   })
 

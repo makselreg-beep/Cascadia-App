@@ -1,17 +1,20 @@
 # Project backlog
 
-Last reconciled: 2026-12-09
+Last reconciled: 2026-12-10
 
 Statuses: `NEXT`, `IN PROGRESS`, `BLOCKED`, `DONE`, `LATER`.
 
 ## P0 — Prove the current server Check-in implementation
 
-- [ ] **NEXT** Inspect the actual Vitest workspace configuration and API test bootstrap. Determine why the attempted file filters did not select tests and why bootstrap requires `DATABASE_URL`.
-- [ ] Inspect `cascadia-api/src/__tests__/global-setup.ts`, `setup.ts`, `helpers/db.ts`, and the test README to understand which tests use committed connections, transactions, cleanup, or resets.
+- [x] Audit Vitest projects, bootstrap and database helpers. The app bootstrap imports the database-backed module registry before core validates a missing `TEST_DATABASE_URL`. Exact historical filters were unavailable. Current CAD file paths are known.
+- [x] Restrict CAD Check-in to working branches, block BOM mutations through CAD pending serialization, and make tombstones conditional and branch-scoped.
+- [ ] **NEXT** Implement checkout generations and fence release, expiry, and retry. Add real concurrency tests for a later checkout held by the same user.
+- [ ] Introduce shared serialization for BOM writers and a transaction-aware diff that preserves unchanged edges. Enable CAD BOM writes only after these protections pass.
+- [ ] Add the finalize attempt journal and durable storage cleanup. Reconcile legacy sessions with partially applied content before switching protocols.
 - [ ] Confirm the exact PostgreSQL target currently configured for the local Cascadia deployment. Do not ask the owner to recreate the repository/environment inventory.
 - [ ] Use the owner's existing empty PLM database as the intended validation database, as requested. Do not create a second database by default. First prove that the selected test commands will not destroy required state.
 - [ ] Run the actual existing CAD manifest/diff and checkout/file race tests using their verified paths and correct environment.
-- [ ] Add dedicated `CadCheckinService` tests for prepare, upload, finalize, abort, conflict handling, retries/idempotency, file hash mismatch, explicit deletion, unresolved occurrences, and root checkout release.
+- [ ] Extend `CadCheckinService` coverage to real PostgreSQL and fault-injected storage for upload, finalize, abort, retries, file hash mismatch, tombstone races, unresolved occurrences, and root checkout release. Run the new conditional-deletion test in `FileService.race.test.ts`.
 - [ ] Run strict typecheck and the relevant test suite; record exact commands and results.
 - [ ] Review migration 0017/0018 against the schema and apply the committed migrations to the intended empty PLM database using the repository's documented migration workflow.
 

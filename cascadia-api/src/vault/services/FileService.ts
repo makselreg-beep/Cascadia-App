@@ -431,7 +431,7 @@ export class FileService {
             { operation: 'FileService.uploadFile', fileId: requestedFileId },
           )
         }
-        return existing as FileRecord
+        return existing
       }
     }
 
@@ -1434,6 +1434,50 @@ export class FileService {
     }
   }
 
+  /** Record a CAD tombstone and its audit history in the caller's transaction. */
+  static async deleteCadFile(
+    tx: TransactionClient,
+    expected: {
+      fileId: string
+      itemId: string
+      branchId: string
+      fileVersion: number
+    },
+    userId: string,
+  ) {
+    const [deleted] = await tx
+      .update(vaultFiles)
+      .set({ deletedAt: new Date(), deletedBy: userId })
+      .where(
+        and(
+          eq(vaultFiles.id, expected.fileId),
+          eq(vaultFiles.itemId, expected.itemId),
+          eq(vaultFiles.branchId, expected.branchId),
+          eq(vaultFiles.fileVersion, expected.fileVersion),
+          eq(vaultFiles.isLatestVersion, true),
+          eq(vaultFiles.isCheckedOut, false),
+          isNull(vaultFiles.deletedAt),
+        ),
+      )
+      .returning()
+    if (!deleted) {
+      throw new ConflictError(
+        'The CAD tombstone no longer matches an unlocked current File Version',
+        {
+          fileId: expected.fileId,
+        },
+      )
+    }
+    await recordFileEvent(tx, FILE_DELETED, userId, null, deleted)
+    await tx.insert(vaultFileHistory).values({
+      fileId: deleted.id,
+      action: 'delete',
+      performedBy: userId,
+      details: { originalFileName: deleted.originalFileName },
+    })
+    return deleted
+  }
+
   /**
    * Restore a deleted file
    */
@@ -1759,7 +1803,7 @@ export class FileService {
           submittedHash !== null &&
           applied.fileHash === submittedHash
         ) {
-          return applied as FileRecord
+          return applied
         }
         throw new ConflictError(
           'The idempotent check-in id is already associated with different file content',

@@ -2,6 +2,14 @@
 
 This is a concise chronological record of work that has been verified. Newest entries go first.
 
+## 2026-12-10 — CAD Check-in P0 protective restrictions
+
+- On `feature/cad-checkin-sync`, blocked CAD Check-in on `main` and disabled CAD-driven BOM writes, including replacement plans from older sessions. The manifest accepts explicit `leaf`, `assembly_partial`, and `assembly_complete` states. A partial or leaf parent is outside its own BOM comparison scope. Any detected change for a complete or legacy comparison scope returns a conflict.
+- Bound tombstones to the current item row, session branch and exact latest file version. The conditional soft-delete, file event, audit entry and CAD Commit share the final PostgreSQL transaction. No storage delete is performed for a tombstone.
+- Added regressions for branch restrictions, manifest completeness, legacy finalize, tombstone scope and conditional deletion. The two commons CAD suites and the mocked service suite passed (30 tests) with a temporary Vitest configuration without database hooks. Scoped ESLint, Prettier and `git diff --check` passed. The new PostgreSQL race test requires a separately authorized test target and was not run.
+- `npm run typecheck` passed for all projects. The final API patch also passed a focused `tsc --noEmit -p cascadia-api/tsconfig.json`.
+- This change needs no migration. Checkout generations, shared BOM writer serialization, and recovery of partial file publication remain follow-up work.
+
 ## 2026-12-09 — Persistent project handover added
 
 - Added root `AGENTS.md` for Codex/AI agent operating rules.

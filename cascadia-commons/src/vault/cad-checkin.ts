@@ -58,6 +58,12 @@ export const cadCheckinDeletedFileSchema = z.object({
   fileVersion: z.number().int().positive(),
 })
 
+const cadBomStateSchema = z.enum([
+  'leaf',
+  'assembly_partial',
+  'assembly_complete',
+])
+
 export const cadCheckinOccurrenceSchema = z.object({
   /** Stable identity of this occurrence in the native CAD document. */
   occurrenceId: z.string().trim().min(1).max(512),
@@ -65,6 +71,8 @@ export const cadCheckinOccurrenceSchema = z.object({
   sourceComponentId: z.string().trim().min(1).max(512).optional(),
   /** Parent occurrence; null means a direct child of the checkout root. */
   parentOccurrenceId: z.string().trim().min(1).max(512).nullable(),
+  /** Completeness of this occurrence's own BOM, independent of its parent. */
+  bomState: cadBomStateSchema.optional(),
   /** Existing PLM identity. Names and paths below are never identity. */
   plmItemMasterId: uuidSchema.optional(),
   plmItemId: uuidSchema.optional(),
@@ -95,6 +103,7 @@ export const cadCheckinManifestSchema = z
       rootItemMasterId: uuidSchema,
       baseCommitId: uuidSchema.optional(),
     }),
+    rootBomState: cadBomStateSchema.optional(),
     source: z.object({
       application: z.string().trim().min(1).max(120),
       version: z.string().trim().max(120).optional(),
@@ -133,7 +142,9 @@ export const cadCheckinManifestSchema = z
 
       // CAD workspaces commonly live on Windows and macOS; reject paths that
       // collide on a case-insensitive filesystem before upload starts.
-      const normalizedPath = file.relativePath.replaceAll('\\', '/').toLowerCase()
+      const normalizedPath = file.relativePath
+        .replaceAll('\\', '/')
+        .toLowerCase()
       if (
         normalizedPath.startsWith('/') ||
         normalizedPath.split('/').some((segment) => segment === '..') ||
@@ -166,10 +177,7 @@ export const cadCheckinManifestSchema = z
       }
       occurrenceById.set(occurrence.occurrenceId, index)
 
-      if (
-        occurrence.plmItemId &&
-        !occurrence.plmItemMasterId
-      ) {
+      if (occurrence.plmItemId && !occurrence.plmItemMasterId) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['occurrences', index, 'plmItemMasterId'],
@@ -177,10 +185,7 @@ export const cadCheckinManifestSchema = z
         })
       }
 
-      if (
-        occurrence.clientFileId &&
-        !fileIds.has(occurrence.clientFileId)
-      ) {
+      if (occurrence.clientFileId && !fileIds.has(occurrence.clientFileId)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['occurrences', index, 'clientFileId'],
@@ -190,6 +195,23 @@ export const cadCheckinManifestSchema = z
     }
 
     for (const [index, occurrence] of manifest.occurrences.entries()) {
+      const directParentIndex =
+        occurrence.parentOccurrenceId === null
+          ? undefined
+          : occurrenceById.get(occurrence.parentOccurrenceId)
+      const parentState =
+        occurrence.parentOccurrenceId === null
+          ? manifest.rootBomState
+          : directParentIndex === undefined
+            ? undefined
+            : manifest.occurrences[directParentIndex]?.bomState
+      if (parentState === 'leaf') {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['occurrences', index, 'parentOccurrenceId'],
+          message: 'A leaf cannot have component occurrences',
+        })
+      }
       if (
         occurrence.parentOccurrenceId !== null &&
         !occurrenceById.has(occurrence.parentOccurrenceId)
@@ -197,7 +219,8 @@ export const cadCheckinManifestSchema = z
         context.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['occurrences', index, 'parentOccurrenceId'],
-          message: 'parentOccurrenceId must reference an occurrence in this manifest',
+          message:
+            'parentOccurrenceId must reference an occurrence in this manifest',
         })
         continue
       }

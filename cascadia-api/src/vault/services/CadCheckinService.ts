@@ -84,6 +84,7 @@ interface SessionRow {
   manifest: unknown
   filePlan: unknown
   expiresAt: Date
+  createdAt: Date
   updatedAt: Date
   finalCommitId: string | null
 }

@@ -504,13 +504,12 @@ export class CadCheckinService {
             action = 'reuse'
           } else {
             await requireFileMutation(request, entry.base.fileId, userId)
-            if (baseFile.isCheckedOut && baseFile.checkedOutBy !== userId) {
-              throw new ConflictError(
-                'A changed CAD file is checked out by another user',
-                { fileId: baseFile.id },
-              )
-            }
-            if (!baseFile.isCheckedOut) {
+            if (
+              !baseFile.isCheckedOut ||
+              baseFile.checkedOutBy !== userId
+            ) {
+              // FileService handles expired foreign locks with its normal
+              // compare-and-set checkout path; a live foreign lock is refused.
               await FileService.checkOutFile(baseFile.id, userId)
               acquiredLocks.push(baseFile.id)
               lockAcquiredBySession = true

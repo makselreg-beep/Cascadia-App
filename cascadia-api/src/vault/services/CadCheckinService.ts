@@ -137,7 +137,7 @@ function activeOccurrenceIds(manifest: CadCheckinManifest): Set<string> {
     manifest.occurrences.map((occurrence) => [
       occurrence.occurrenceId,
       occurrence,
-    ]),
+    ] as const),
   )
   const cache = new Map<string, boolean>()
   const active = (id: string): boolean => {

@@ -136,8 +136,10 @@ describe('cadCheckinManifestSchema', () => {
 
   it('requires a stable Part master ID whenever a branch item ID is supplied', () => {
     const base = manifest()
-    const { plmItemMasterId: _masterId, ...withoutMaster } =
-      base.occurrences[0]!
+    const withoutMaster = {
+      ...base.occurrences[0]!,
+    } as Record<string, unknown>
+    delete withoutMaster.plmItemMasterId
     const input = { ...base, occurrences: [withoutMaster] }
 
     expect(cadCheckinManifestSchema.safeParse(input).success).toBe(false)

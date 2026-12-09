@@ -1019,7 +1019,7 @@ export class CadCheckinService {
           sourceDocumentId: manifest.source.documentId,
         }
 
-        let result
+        let result: Awaited<ReturnType<typeof FileService.uploadFile>> | null
         if (planned.baseFileId) {
           result = await FileService.checkInFile(
             planned.baseFileId,

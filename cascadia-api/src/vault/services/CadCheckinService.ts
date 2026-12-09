@@ -777,18 +777,12 @@ export class CadCheckinService {
         await requireItemFileMutation(request, parent.id, userId)
       }
 
-      const activeIds = activeOccurrenceIds(manifest)
       for (const occurrence of manifest.occurrences) {
-        if (
-          !activeIds.has(occurrence.occurrenceId) ||
-          !occurrence.plmItemMasterId
-        ) {
-          continue
-        }
-        const mapped = parentItems.get(occurrence.plmItemMasterId)
+        if (!occurrence.plmItemMasterId) continue
+        const mapped = scopeItems.get(occurrence.plmItemMasterId)
         if (!mapped || mapped.itemType !== 'Part') {
           throw new ValidationError(
-            'Every active CAD occurrence mapping must resolve to a Part',
+            'Every CAD occurrence mapping must resolve to a Part',
             [{ field: 'occurrences', message: occurrence.occurrenceId }],
           )
         }

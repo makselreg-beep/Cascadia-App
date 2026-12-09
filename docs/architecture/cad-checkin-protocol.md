@@ -89,6 +89,8 @@ The server exposes the protocol under `/api/v1/cad-checkins`:
 
 The upload request body is the file itself (not multipart form data). The current per-file upload limit is 100 MiB. Sessions expire after two hours. A client must upload only entries returned with `uploadRequired: true`; entries planned as `reuse` require no transfer.
 
+The `clientFileId` path segment must be URL-encoded by the client. If prepare reports unresolved occurrences or conflicting BOM attributes, do not upload or finalize that session: abort it, resolve the mappings/attributes in the CAD adapter, and submit a new manifest. The session manifest is immutable after prepare.
+
 Prepare also verifies that the root checkout belongs to the caller and that every active BOM parent is editable on the same branch. This means a nested subassembly whose own BOM is being synchronized must have its branch working copy checked out by the caller. A changed existing vault file is locked during prepare; abort releases only locks that the session itself acquired.
 
 ### Persistence and retry behavior

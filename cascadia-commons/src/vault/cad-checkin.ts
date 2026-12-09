@@ -75,11 +75,11 @@ export const cadCheckinOccurrenceSchema = z.object({
   nodeKey: z.string().trim().min(1).max(512).optional(),
   name: z.string().trim().min(1).max(512),
   partNumber: z.string().trim().max(160).optional(),
-  path: z.array(z.string().max(512)).max(64),
+  path: z.array(z.string().trim().min(1).max(512)).min(1).max(64),
   referenceDesignator: z.string().trim().max(160).optional(),
   findNumber: z.number().int().positive().optional(),
   option: optionConditionSchema.nullable().optional(),
-  targetMakeCode: z.string().trim().max(50).nullable().optional(),
+  targetMakeCode: z.string().trim().min(1).max(50).nullable().optional(),
   /** Suppressed occurrences are present in the document but not in the BOM. */
   suppressed: z.boolean().default(false),
 })

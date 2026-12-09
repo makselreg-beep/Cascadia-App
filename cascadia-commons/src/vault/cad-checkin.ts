@@ -40,7 +40,7 @@ export const cadCheckinFileSchema = z.object({
   clientFileId: z.string().trim().min(1).max(160),
   /** PLM owner identity. masterId survives Part revisions. */
   plmItemMasterId: uuidSchema,
-  /** Branch-specific item row; optional for a new/unresolved owner. */
+  /** Branch-specific item row; optional until the branch row is resolved. */
   plmItemId: uuidSchema.optional(),
   /** Present when this file already exists in the checked-out vault scope. */
   base: cadCheckinFileBaseSchema.optional(),
@@ -107,6 +107,7 @@ export const cadCheckinManifestSchema = z
   })
   .superRefine((manifest, context) => {
     const fileIds = new Set<string>()
+    const baseFileIds = new Set<string>()
     const paths = new Set<string>()
 
     for (const [index, file] of manifest.files.entries()) {
@@ -118,6 +119,17 @@ export const cadCheckinManifestSchema = z
         })
       }
       fileIds.add(file.clientFileId)
+
+      if (file.base) {
+        if (baseFileIds.has(file.base.fileId)) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['files', index, 'base', 'fileId'],
+            message: 'A base file may appear only once in a manifest',
+          })
+        }
+        baseFileIds.add(file.base.fileId)
+      }
 
       // CAD workspaces commonly live on Windows and macOS; reject paths that
       // collide on a case-insensitive filesystem before upload starts.
@@ -144,16 +156,6 @@ export const cadCheckinManifestSchema = z
     }
 
     const occurrenceById = new Map<string, number>()
-    for (const [index, file] of manifest.files.entries()) {
-      if (file.plmItemId && !file.plmItemMasterId) {
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['files', index, 'plmItemMasterId'],
-          message: 'plmItemMasterId is required when plmItemId is supplied',
-        })
-      }
-    }
-
     for (const [index, occurrence] of manifest.occurrences.entries()) {
       if (occurrenceById.has(occurrence.occurrenceId)) {
         context.addIssue({
@@ -216,13 +218,10 @@ export const cadCheckinManifestSchema = z
         visited.add(parentId)
         const parentIndex = occurrenceById.get(parentId)
         if (parentIndex === undefined) break
-        parentId = manifest.occurrences[parentIndex].parentOccurrenceId
+        parentId = manifest.occurrences[parentIndex]!.parentOccurrenceId
       }
     }
 
-    const baseFileIds = new Set(
-      manifest.files.flatMap((file) => (file.base ? [file.base.fileId] : [])),
-    )
     const deletedIds = new Set<string>()
     for (const [index, deleted] of manifest.deletedFiles.entries()) {
       if (baseFileIds.has(deleted.fileId)) {

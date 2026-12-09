@@ -1730,9 +1730,13 @@ export class FileService {
     }
 
     let newVersion: FileRecord | null = null
+    // A check-in is a content version only when the bytes actually differ.
+    // Compute the digest once, on the server; a byte-identical save releases
+    // the lock without manufacturing another immutable File Version.
+    const submittedHash =
+      newFileData && metadata ? generateFileHash(newFileData) : null
 
-    // If new file data provided, create new version
-    if (newFileData && metadata) {
+    if (newFileData && metadata && submittedHash !== file.fileHash) {
       if (!validateFileSize(newFileData.length)) {
         throw new FileTooLargeError(100 * 1024 * 1024, newFileData.length)
       }
@@ -1776,7 +1780,7 @@ export class FileService {
       // Create new version
       const newVersionNumber = file.fileVersion + 1
       const newFileId = crypto.randomUUID()
-      const fileHash = await generateFileHash(newFileData)
+      const fileHash = submittedHash!
       const sanitized = sanitizeFilename(stored.originalFileName)
       const storagePath = generateStoragePath(
         item.masterId,
@@ -1877,15 +1881,33 @@ export class FileService {
 
       newVersion = newRecord as FileRecord
     } else {
-      // Just unlock without new version
-      await db
+      // No new version is needed when the submitted bytes match the current
+      // head (or when the caller checks in without uploading). Release only
+      // the lock we still own; a concurrent supersede/unlock must not be
+      // overwritten by this stale request.
+      const released = await db
         .update(vaultFiles)
         .set({
           isCheckedOut: false,
           checkedOutBy: null,
           checkedOutAt: null,
         })
-        .where(eq(vaultFiles.id, fileId))
+        .where(
+          and(
+            eq(vaultFiles.id, fileId),
+            eq(vaultFiles.isLatestVersion, true),
+            eq(vaultFiles.isCheckedOut, true),
+            eq(vaultFiles.checkedOutBy, userId),
+          ),
+        )
+        .returning({ id: vaultFiles.id })
+
+      if (released.length === 0) {
+        throw new ConflictError(
+          `File '${file.originalFileName}' was superseded or unlocked while this check-in was being written; check the file's current version before checking in again`,
+          { operation: 'FileService.checkInFile', fileId },
+        )
+      }
     }
 
     // Log checkin action

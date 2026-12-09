@@ -11,7 +11,6 @@ CREATE TABLE "cad_checkin_sessions" (
   "file_plan" jsonb NOT NULL,
   "expires_at" timestamp with time zone NOT NULL,
   "finalized_at" timestamp with time zone,
-  "final_commit_id" uuid,
   "created_at" timestamp with time zone DEFAULT now() NOT NULL,
   "updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -39,8 +38,6 @@ CREATE TABLE "cad_checkin_uploads" (
   "storage_path" text NOT NULL,
   "file_size" bigint NOT NULL,
   "file_hash" varchar(64) NOT NULL,
-  "applied_file_id" uuid,
-  "applied_at" timestamp with time zone,
   "uploaded_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint

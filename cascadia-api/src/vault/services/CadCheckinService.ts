@@ -936,7 +936,9 @@ export class CadCheckinService {
         branch.id,
       )
       for (const parent of parentItems.values()) {
-        await requireItemFileMutation(request, parent.id, userId)
+        await requireItemFileMutation(request, parent.id, userId, {
+          requireEditable: false,
+        })
       }
       const currentBom = await currentBomForParents(parentItems, branch.id)
       const isAtPreparedBom =
@@ -950,6 +952,11 @@ export class CadCheckinService {
         )
       }
       const bomChanges = plan.bomChanges
+      if (bomChanges.length > 0 && !isAtAppliedBom) {
+        for (const parent of parentItems.values()) {
+          await requireItemFileMutation(request, parent.id, userId)
+        }
+      }
 
       const itemChanges = new Map<
         string,
@@ -1019,7 +1026,28 @@ export class CadCheckinService {
         }
 
         let result: Awaited<ReturnType<typeof FileService.uploadFile>> | null
-        if (planned.baseFileId) {
+        const alreadyApplied = await FileService.getFileMetadata(
+          planned.targetFileId,
+        )
+        if (alreadyApplied) {
+          if (
+            alreadyApplied.deletedAt ||
+            !alreadyApplied.isLatestVersion ||
+            alreadyApplied.fileHash !== entry.sha256 ||
+            alreadyApplied.itemId !== planned.itemId ||
+            alreadyApplied.branchId !== branch.id
+          ) {
+            throw new ConflictError(
+              'A previously applied CAD file no longer matches this session',
+              { clientFileId: planned.clientFileId },
+            )
+          }
+          await requireItemFileMutation(request, planned.itemId, userId, {
+            requireEditable: false,
+          })
+          result = alreadyApplied
+        } else if (planned.baseFileId) {
+          await requireFileMutation(request, planned.baseFileId, userId)
           result = await FileService.checkInFile(
             planned.baseFileId,
             userId,
@@ -1028,6 +1056,12 @@ export class CadCheckinService {
             { newFileId: planned.targetFileId },
           )
         } else {
+          const access = await requireItemFileMutation(
+            request,
+            planned.itemId,
+            userId,
+          )
+          await requireUploadBranchContext(access.item, access.branch, branch.id)
           result = await FileService.uploadFile({
             itemId: planned.itemId,
             branchId: branch.id,

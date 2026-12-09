@@ -347,8 +347,17 @@ export class CadCheckinService {
       .from(cadCheckinSessions)
       .where(
         and(
-          eq(cadCheckinSessions.status, 'prepared'),
           lt(cadCheckinSessions.expiresAt, new Date()),
+          or(
+            eq(cadCheckinSessions.status, 'prepared'),
+            and(
+              eq(cadCheckinSessions.status, 'finalizing'),
+              lt(
+                cadCheckinSessions.updatedAt,
+                new Date(Date.now() - 30 * 60 * 1000),
+              ),
+            ),
+          ),
         ),
       )
       .limit(25)
@@ -362,8 +371,17 @@ export class CadCheckinService {
         .where(
           and(
             eq(cadCheckinSessions.id, session.id),
-            eq(cadCheckinSessions.status, 'prepared'),
             lt(cadCheckinSessions.expiresAt, new Date()),
+            or(
+              eq(cadCheckinSessions.status, 'prepared'),
+              and(
+                eq(cadCheckinSessions.status, 'finalizing'),
+                lt(
+                  cadCheckinSessions.updatedAt,
+                  new Date(Date.now() - 30 * 60 * 1000),
+                ),
+              ),
+            ),
           ),
         )
         .returning({ id: cadCheckinSessions.id })

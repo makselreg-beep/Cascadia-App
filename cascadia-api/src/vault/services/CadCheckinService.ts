@@ -807,6 +807,27 @@ export class CadCheckinService {
         )
       }
 
+      for (const planned of plan.files) {
+        if (planned.action !== 'reuse' || !planned.baseFileId) continue
+        const entry = manifest.files.find(
+          (file) => file.clientFileId === planned.clientFileId,
+        )!
+        const current = await FileService.getFileMetadata(planned.baseFileId)
+        if (
+          !current ||
+          current.deletedAt ||
+          !current.isLatestVersion ||
+          current.fileVersion !== entry.base?.fileVersion ||
+          current.fileHash !== entry.base?.sha256
+        ) {
+          throw new ConflictError(
+            'A reused File Version changed after CAD check-in prepare',
+            { clientFileId: planned.clientFileId, fileId: planned.baseFileId },
+          )
+        }
+        await requireFileAccess(planned.baseFileId, userId)
+      }
+
       const staged = new Map<string, { storagePath: string; data: Buffer }>()
       const storage = await FileService.getStorage()
       for (const file of plan.files) {

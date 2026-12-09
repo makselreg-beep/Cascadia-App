@@ -983,10 +983,56 @@ export class CadCheckinService {
   ) {
     let session = await getSession(sessionId, userId)
     if (session.status === 'finalized') {
+      // A prior finalize may have committed the session but failed while
+      // releasing the root checkout. Retry that release only when the lock
+      // still belongs to this session: a later checkout by the same user must
+      // never be cleared by replaying an old finalize request.
+      const manifest = asManifest(session.manifest)
+      const [checkout] = await db
+        .select()
+        .from(branchItems)
+        .where(
+          and(
+            eq(branchItems.branchId, session.branchId),
+            eq(branchItems.itemMasterId, session.rootItemMasterId),
+          ),
+        )
+        .limit(1)
+
+      let checkoutReleased =
+        !checkout ||
+        checkout.checkedOutBy !== userId ||
+        !checkout.checkedOutAt ||
+        checkout.checkedOutAt > session.createdAt
+
+      if (
+        checkout &&
+        checkout.checkedOutBy === userId &&
+        checkout.checkedOutAt &&
+        checkout.checkedOutAt <= session.createdAt
+      ) {
+        try {
+          await CheckoutService.checkin(
+            manifest.checkout.rootItemMasterId,
+            session.branchId,
+            userId,
+          )
+          checkoutReleased = true
+        } catch {
+          const [current] = await db
+            .select({ checkedOutBy: branchItems.checkedOutBy })
+            .from(branchItems)
+            .where(eq(branchItems.id, checkout.id))
+            .limit(1)
+          checkoutReleased = !current || current.checkedOutBy !== userId
+        }
+      }
+
       return {
         success: true,
         alreadyFinalized: true,
         commitId: session.finalCommitId,
+        checkoutReleased,
       }
     }
     const priorPlan = session.filePlan as StoredFilePlan

@@ -380,6 +380,10 @@ export class CadCheckinService {
         hasApplied = await hasAppliedContent(session as SessionRow, plan)
       } catch {
         // If the branch cannot be inspected safely, leave the session resumable.
+        await db
+          .update(cadCheckinSessions)
+          .set({ status: 'prepared', updatedAt: new Date() })
+          .where(eq(cadCheckinSessions.id, session.id))
         continue
       }
       if (hasApplied) {

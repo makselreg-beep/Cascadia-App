@@ -17,6 +17,7 @@ import {
   cadCheckinSessions,
   cadCheckinUploads,
   items,
+  itemRelationships,
   vaultFiles,
 } from '@/db/schema'
 import {
@@ -36,6 +37,7 @@ import {
   ItemRelationshipService,
 } from '@/items/services/ItemRelationshipService'
 import { ItemService } from '@/items/services/ItemService'
+import { BranchService } from '@/services/BranchService'
 import { CheckoutService } from '@/services/CheckoutService'
 import { CommitService } from '@/services/CommitService'
 import { VersionResolver } from '@/services/VersionResolver'
@@ -186,9 +188,13 @@ async function resolveBranchItems(
   masterIds: string[],
   branchId: string,
 ): Promise<Map<string, typeof items.$inferSelect>> {
+  const branchResult = await VersionResolver.getBranchItems(branchId)
+  const byMaster = new Map(
+    branchResult.items.map((item) => [item.masterId, item] as const),
+  )
   const resolved = new Map<string, typeof items.$inferSelect>()
   for (const masterId of masterIds) {
-    const item = await VersionResolver.getWorkingVersion(masterId, branchId)
+    const item = byMaster.get(masterId)
     if (!item) {
       throw new ConflictError(
         'A CAD manifest item is no longer present on the checked-out branch',
@@ -226,30 +232,176 @@ async function currentBomForParents(
   parentItems: Map<string, typeof items.$inferSelect>,
   branchId: string,
 ): Promise<Array<CadBomLine>> {
-  const lines: Array<CadBomLine> = []
-  for (const parent of parentItems.values()) {
-    const relationships =
-      await ItemRelationshipService.getRelationshipsWithDetailsForBranch(
-        parent.id,
-        branchId,
-        'BOM',
-      )
-    for (const relationship of relationships) {
-      if (!relationship.targetItem) continue
-      lines.push({
+  const parents = [...parentItems.values()]
+  if (parents.length === 0) return []
+
+  const parentById = new Map(parents.map((item) => [item.id, item] as const))
+  const parentIds = parents.map((item) => item.id)
+  const relationships = await db
+    .select()
+    .from(itemRelationships)
+    .where(
+      and(
+        inArray(itemRelationships.sourceId, parentIds),
+        eq(itemRelationships.relationshipType, 'BOM'),
+      ),
+    )
+  if (relationships.length === 0) return []
+
+  const originalTargetIds = [
+    ...new Set(relationships.map((relationship) => relationship.targetId)),
+  ]
+  const originalTargets = await db
+    .select({
+      id: items.id,
+      masterId: items.masterId,
+      isDeleted: items.isDeleted,
+    })
+    .from(items)
+    .where(inArray(items.id, originalTargetIds))
+  const targetById = new Map(
+    originalTargets
+      .filter((item) => !item.isDeleted)
+      .map((item) => [item.id, item] as const),
+  )
+  const targetMasterIds = [
+    ...new Set([...targetById.values()].map((item) => item.masterId)),
+  ]
+
+  const branchTargets =
+    targetMasterIds.length > 0
+      ? await db
+          .select({
+            itemMasterId: branchItems.itemMasterId,
+            currentItemId: branchItems.currentItemId,
+          })
+          .from(branchItems)
+          .where(
+            and(
+              eq(branchItems.branchId, branchId),
+              inArray(branchItems.itemMasterId, targetMasterIds),
+            ),
+          )
+      : []
+  const branchTargetByMaster = new Map(
+    branchTargets
+      .filter((row) => row.currentItemId)
+      .map((row) => [row.itemMasterId, row.currentItemId!] as const),
+  )
+
+  const designIds = [
+    ...new Set(
+      parents
+        .map((parent) => parent.designId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ]
+  const mainBranches = await Promise.all(
+    designIds.map(async (designId) => ({
+      designId,
+      branch: await BranchService.getMainBranch(designId),
+    })),
+  )
+  const mainBranchByDesign = new Map(
+    mainBranches
+      .filter((row) => row.branch)
+      .map((row) => [row.designId, row.branch!] as const),
+  )
+  const mainBranchIds = [
+    ...new Set([...mainBranchByDesign.values()].map((branch) => branch.id)),
+  ]
+  const parentMasterIds = [...new Set(parents.map((parent) => parent.masterId))]
+  const mainParentRows =
+    mainBranchIds.length > 0
+      ? await db
+          .select({
+            branchId: branchItems.branchId,
+            itemMasterId: branchItems.itemMasterId,
+            currentItemId: branchItems.currentItemId,
+          })
+          .from(branchItems)
+          .where(
+            and(
+              inArray(branchItems.branchId, mainBranchIds),
+              inArray(branchItems.itemMasterId, parentMasterIds),
+            ),
+          )
+      : []
+  const mainParentByKey = new Map(
+    mainParentRows
+      .filter((row) => row.currentItemId)
+      .map(
+        (row) =>
+          [row.branchId + ':' + row.itemMasterId, row.currentItemId!] as const,
+      ),
+  )
+
+  const resolved = relationships.map((relationship) => {
+    const parent = parentById.get(relationship.sourceId)
+    if (!parent) return null
+    const mainBranch = parent.designId
+      ? mainBranchByDesign.get(parent.designId)
+      : undefined
+    const mainItemId = mainBranch
+      ? mainParentByKey.get(mainBranch.id + ':' + parent.masterId)
+      : undefined
+    const hasBranchSource =
+      Boolean(mainBranch) &&
+      branchId !== mainBranch!.id &&
+      Boolean(mainItemId) &&
+      mainItemId !== parent.id
+    const targetMasterId = targetById.get(relationship.targetId)?.masterId
+    const branchTargetId = targetMasterId
+      ? branchTargetByMaster.get(targetMasterId)
+      : undefined
+    return {
+      relationship,
+      parent,
+      targetId: hasBranchSource
+        ? branchTargetId ?? relationship.targetId
+        : relationship.targetId,
+    }
+  }).filter(
+    (
+      row,
+    ): row is {
+      relationship: (typeof relationships)[number]
+      parent: (typeof parents)[number]
+      targetId: string
+    } => row !== null,
+  )
+
+  const resolvedTargetIds = [...new Set(resolved.map((row) => row.targetId))]
+  const resolvedTargets = await db
+    .select({
+      id: items.id,
+      masterId: items.masterId,
+      isDeleted: items.isDeleted,
+    })
+    .from(items)
+    .where(inArray(items.id, resolvedTargetIds))
+  const resolvedTargetById = new Map(
+    resolvedTargets
+      .filter((item) => !item.isDeleted)
+      .map((item) => [item.id, item] as const),
+  )
+
+  return resolved.flatMap(({ relationship, parent, targetId }) => {
+    const target = resolvedTargetById.get(targetId)
+    if (!target) return []
+    return [
+      {
         parentMasterId: parent.masterId,
-        childMasterId: relationship.targetItem.masterId,
+        childMasterId: target.masterId,
         referenceDesignator: relationship.referenceDesignator ?? null,
         option: relationship.option ?? null,
         targetMakeCode: relationship.targetMakeCode ?? null,
         quantity: Number(relationship.quantity ?? '1'),
         findNumber: relationship.findNumber ?? null,
-      })
-    }
-  }
-  return lines
+      },
+    ]
+  })
 }
-
 async function validateCheckout(
   request: Request,
   userId: string,

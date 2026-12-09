@@ -31,7 +31,9 @@ import {
   requireItemFileMutation,
 } from '@/vault/file-mutation-policy'
 import { FileService } from '@/vault/services/FileService'
-import { ItemRelationshipService } from '@/items/services/ItemRelationshipService'
+import {
+  ItemRelationshipService,
+} from '@/items/services/ItemRelationshipService'
 import { ItemService } from '@/items/services/ItemService'
 import { CheckoutService } from '@/services/CheckoutService'
 import { CommitService } from '@/services/CommitService'
@@ -821,7 +823,9 @@ export class CadCheckinService {
       )
       .returning()
     if (!claimed) {
-      throw new ConflictError('This CAD check-in session is already being finalized')
+      throw new ConflictError(
+        'This CAD check-in session is already being finalized',
+      )
     }
     session = claimed as SessionRow
 

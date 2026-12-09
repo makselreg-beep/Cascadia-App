@@ -114,6 +114,8 @@ export interface UploadFileOptions {
   allowDuplicates?: boolean
   /** Defer history commit creation to a compound operation. */
   skipCommit?: boolean
+  /** Optional stable id supplied by an idempotent compound upload. */
+  fileId?: string
   /** Designate this upload as the item's thumbnail (image files only) */
   isItemThumbnail?: boolean
   /** Null/omitted means common to every execution of the owning Part. */
@@ -337,6 +339,7 @@ export class FileService {
       maxSizeBytes = 100 * 1024 * 1024, // 100MB default
       allowDuplicates = true, // Opt-in: set false to reject files with duplicate SHA-256 hashes per item
       skipCommit = false,
+      fileId: requestedFileId,
       isItemThumbnail = false,
       applicability = null,
     } = options
@@ -411,6 +414,25 @@ export class FileService {
     // Generate file hash
     const fileHash = await generateFileHash(file)
 
+    // A compound CAD check-in supplies a stable file id so a retried finalize
+    // can discover the already-created row instead of creating a duplicate.
+    if (requestedFileId) {
+      const existing = await this.getFileMetadata(requestedFileId)
+      if (existing) {
+        if (
+          existing.itemId !== itemId ||
+          existing.fileHash !== fileHash ||
+          existing.deletedAt
+        ) {
+          throw new ConflictError(
+            'The idempotent upload id is already associated with different file content',
+            { operation: 'FileService.uploadFile', fileId: requestedFileId },
+          )
+        }
+        return existing as FileRecord
+      }
+    }
+
     // Check for duplicates if not allowed
     if (!allowDuplicates) {
       const existing = await db
@@ -431,7 +453,7 @@ export class FileService {
     }
 
     // Generate unique file ID
-    const fileId = crypto.randomUUID()
+    const fileId = requestedFileId ?? crypto.randomUUID()
 
     // Sanitize filename
     const sanitized = sanitizeFilename(metadata.originalFileName)
@@ -1721,7 +1743,29 @@ export class FileService {
     userId: string,
     newFileData?: Buffer,
     metadata?: FileUploadMetadata,
+    options: { newFileId?: string } = {},
   ): Promise<FileRecord | null> {
+    // The new-version id is stable within a CAD check-in session. If a prior
+    // attempt committed the version but lost its response, return that row.
+    if (options.newFileId) {
+      const applied = await this.getFileMetadata(options.newFileId)
+      if (applied) {
+        const submittedHash = newFileData ? generateFileHash(newFileData) : null
+        if (
+          applied.isLatestVersion &&
+          !applied.deletedAt &&
+          submittedHash !== null &&
+          applied.fileHash === submittedHash
+        ) {
+          return applied as FileRecord
+        }
+        throw new ConflictError(
+          'The idempotent check-in id is already associated with different file content',
+          { operation: 'FileService.checkInFile', fileId: options.newFileId },
+        )
+      }
+    }
+
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
@@ -1786,7 +1830,7 @@ export class FileService {
 
       // Create new version
       const newVersionNumber = file.fileVersion + 1
-      const newFileId = crypto.randomUUID()
+      const newFileId = options.newFileId ?? crypto.randomUUID()
       const fileHash = submittedHash!
       const sanitized = sanitizeFilename(stored.originalFileName)
       const storagePath = generateStoragePath(

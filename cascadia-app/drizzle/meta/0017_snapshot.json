@@ -13872,12 +13872,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "final_commit_id": {
-          "name": "final_commit_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -14049,18 +14043,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "applied_file_id": {
-          "name": "applied_file_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "applied_at": {
-          "name": "applied_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {

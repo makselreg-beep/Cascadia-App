@@ -608,7 +608,10 @@ export class CadCheckinService {
     const now = new Date()
 
     try {
-      const scopeItems = await resolveBranchItems([...scopeMasterIds], branch.id)
+      const scopeItems = await resolveBranchItems(
+        [...scopeMasterIds],
+        branch.id,
+      )
       for (const entry of manifest.files) {
         if (!scopeMasterIds.has(entry.plmItemMasterId)) {
           throw new ValidationError(

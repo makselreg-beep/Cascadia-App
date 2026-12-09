@@ -58,6 +58,7 @@ import {
 } from 'vitest'
 import { and, eq } from 'drizzle-orm'
 import { FileService } from './FileService'
+import { generateFileHash } from '@/vault/utils'
 import type { TestUser } from '@/__tests__/fixtures/users'
 import type { FileUploadMetadata } from '@/vault/storage'
 import { ConcurrentTestDatabase } from '@/__tests__/helpers/concurrent-db'
@@ -371,6 +372,37 @@ describe('FileService — vault writes under real concurrency', () => {
       }
 
       await expectIntactChain(itemId, 2)
+    })
+
+    it('does not create a new File Version when the checked-in bytes are identical', async () => {
+      const { fileId, itemId, contenders } =
+        await contendedFile('chain-checkin-identical')
+      const [holder] = contenders
+      const originalBytes = Buffer.from('unchanged-original')
+
+      await concurrent.db
+        .update(vaultFiles)
+        .set({ fileHash: generateFileHash(originalBytes) })
+        .where(eq(vaultFiles.id, fileId))
+
+      await FileService.checkOutFile(fileId, holder!.id)
+
+      const result = await FileService.checkInFile(
+        fileId,
+        holder!.id,
+        originalBytes,
+        CHECKIN_METADATA,
+      )
+
+      expect(result).toBeNull()
+      const chain = await expectIntactChain(itemId, 1)
+      expect(chain[0]?.fileVersion).toBe(1)
+      expect(chain[0]?.isCheckedOut).toBe(false)
+      expect(chain[0]?.checkedOutBy).toBeNull()
+
+      const logged = await historyFor(fileId, 'checkin')
+      expect(logged).toHaveLength(1)
+      expect(logged[0]?.details).toMatchObject({ newVersion: null })
     })
 
     it('lets exactly one of two simultaneous check-ins take the chain head', async () => {

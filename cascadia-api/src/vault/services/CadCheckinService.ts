@@ -83,7 +83,11 @@ function asManifest(value: unknown): CadCheckinManifest {
   return cadCheckinManifestSchema.parse(value)
 }
 
-function assertSessionLive(session: SessionRow, userId: string): void {
+function assertSessionLive(
+  session: SessionRow,
+  userId: string,
+  allowExpired = false,
+): void {
   if (session.createdBy !== userId) {
     throw new NotFoundError('CAD check-in session', session.id)
   }
@@ -97,7 +101,7 @@ function assertSessionLive(session: SessionRow, userId: string): void {
   ) {
     throw new ConflictError('This CAD check-in session is already being finalized')
   }
-  if (session.expiresAt.getTime() <= Date.now()) {
+  if (!allowExpired && session.expiresAt.getTime() <= Date.now()) {
     throw new ConflictError('CAD check-in session has expired; prepare a new session')
   }
 }
@@ -294,6 +298,14 @@ export class CadCheckinService {
         .select()
         .from(cadCheckinUploads)
         .where(eq(cadCheckinUploads.sessionId, session.id))
+      // A partial finalize must remain resumable even after its nominal TTL.
+      if (uploads.some((upload) => upload.appliedFileId)) {
+        await db
+          .update(cadCheckinSessions)
+          .set({ status: 'prepared', updatedAt: new Date() })
+          .where(eq(cadCheckinSessions.id, session.id))
+        continue
+      }
       await Promise.all(
         uploads.map((upload) =>
           storage.delete(upload.storagePath).catch(() => undefined),
@@ -636,7 +648,12 @@ export class CadCheckinService {
         commitId: session.finalCommitId,
       }
     }
-    assertSessionLive(session, userId)
+    const priorUploads = await db
+      .select()
+      .from(cadCheckinUploads)
+      .where(eq(cadCheckinUploads.sessionId, sessionId))
+    const hasAppliedFile = priorUploads.some((upload) => upload.appliedFileId)
+    assertSessionLive(session, userId, hasAppliedFile)
 
     const [claimed] = await db
       .update(cadCheckinSessions)

@@ -608,6 +608,7 @@ export class CadCheckinService {
     const now = new Date()
 
     try {
+      const scopeItems = await resolveBranchItems([...scopeMasterIds], branch.id)
       for (const entry of manifest.files) {
         if (!scopeMasterIds.has(entry.plmItemMasterId)) {
           throw new ValidationError(
@@ -620,10 +621,7 @@ export class CadCheckinService {
           throw new FileTooLargeError(MAX_CAD_FILE_BYTES, entry.sizeBytes)
         }
 
-        const item = await VersionResolver.getWorkingVersion(
-          entry.plmItemMasterId,
-          branch.id,
-        )
+        const item = scopeItems.get(entry.plmItemMasterId) ?? null
         if (!item) {
           throw new ConflictError(
             'A file owner is not present on the checked-out branch',
@@ -758,7 +756,12 @@ export class CadCheckinService {
       }
 
       const parentMasterIds = bomParentMasters(manifest)
-      const parentItems = await resolveBranchItems(parentMasterIds, branch.id)
+      const parentItems = new Map(
+        parentMasterIds.map((masterId) => [
+          masterId,
+          scopeItems.get(masterId)!,
+        ]),
+      )
       // Every parent whose BOM may be replaced must independently satisfy
       // the same item access, RBAC and working-branch edit-lock policy.
       for (const parent of parentItems.values()) {
@@ -1118,9 +1121,20 @@ export class CadCheckinService {
         staged.set(file.clientFileId, { storagePath: upload.storagePath, data })
       }
 
-      const parentItems = await resolveBranchItems(
-        plan.bomParentMasterIds,
-        branch.id,
+      const scopeMasterIds = [
+        ...new Set([
+          manifest.checkout.rootItemMasterId,
+          ...manifest.occurrences.flatMap((occurrence) =>
+            occurrence.plmItemMasterId ? [occurrence.plmItemMasterId] : [],
+          ),
+        ]),
+      ]
+      const scopeItems = await resolveBranchItems(scopeMasterIds, branch.id)
+      const parentItems = new Map(
+        plan.bomParentMasterIds.map((masterId) => [
+          masterId,
+          scopeItems.get(masterId)!,
+        ]),
       )
       for (const parent of parentItems.values()) {
         await requireItemFileMutation(request, parent.id, userId, {
@@ -1339,10 +1353,7 @@ export class CadCheckinService {
         }> = []
         for (const line of proposed.lines) {
           const source = parentItems.get(line.parentMasterId)
-          const target = await VersionResolver.getWorkingVersion(
-            line.childMasterId,
-            branch.id,
-          )
+          const target = scopeItems.get(line.childMasterId)
           if (!source || !target) {
             throw new ConflictError(
               'A proposed BOM item is no longer available on the branch',

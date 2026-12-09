@@ -29,6 +29,7 @@ import { requireBranchAccess, requireFileAccess } from '@/auth/access'
 import {
   requireFileMutation,
   requireItemFileMutation,
+  requireUploadBranchContext,
 } from '@/vault/file-mutation-policy'
 import { FileService } from '@/vault/services/FileService'
 import {
@@ -512,7 +513,12 @@ export class CadCheckinService {
             }
           }
         } else {
-          await requireItemFileMutation(request, item.id, userId)
+          const access = await requireItemFileMutation(
+            request,
+            item.id,
+            userId,
+          )
+          await requireUploadBranchContext(access.item, access.branch, branch.id)
         }
 
         plannedFiles.push({
@@ -991,7 +997,12 @@ export class CadCheckinService {
         if (planned.baseFileId) {
           await requireFileMutation(request, planned.baseFileId, userId)
         } else {
-          await requireItemFileMutation(request, planned.itemId, userId)
+          const access = await requireItemFileMutation(
+            request,
+            planned.itemId,
+            userId,
+          )
+          await requireUploadBranchContext(access.item, access.branch, branch.id)
         }
         const metadata: FileUploadMetadata = {
           originalFileName: entry.fileName,

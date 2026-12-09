@@ -13859,6 +13859,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "final_commit_id": {
+          "name": "final_commit_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -13872,12 +13878,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "final_commit_id": {
-          "name": "final_commit_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -14043,13 +14043,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "uploaded_at": {
-          "name": "uploaded_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
         "applied_file_id": {
           "name": "applied_file_id",
           "type": "uuid",
@@ -14061,6 +14054,13 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "uploaded_at": {
+          "name": "uploaded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         }
       },
       "indexes": {

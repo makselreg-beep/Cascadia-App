@@ -2,6 +2,13 @@
 
 This is a concise chronological record of work that has been verified. Newest entries go first.
 
+## 2026-12-09 — Persistent project handover added
+
+- Added root `AGENTS.md` for Codex/AI agent operating rules.
+- Added `docs/project/` with project state, architecture, accepted decisions, development log, TODO, and deployment status.
+- Updated Draft PR #1 to include the handover entry point and accurately state validation status.
+- Latest docs commit at this reconciliation: `a6d0870996e89cf87b46bde657d6e5d9ad0a4f21` (the project-state file update follows in the next commit).
+
 ## 2026-12-09 — CAD Check-in server implementation and handover
 
 Repository: `makselreg-beep/Cascadia-App`  

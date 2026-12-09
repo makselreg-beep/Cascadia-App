@@ -11,7 +11,7 @@ Local working directory reported by owner: `C:\PLM\cascadia-plm3-source`
 | Field | Value |
 |---|---|
 | Working branch | `feature/cad-checkin-sync` |
-| Recorded HEAD | `e79cd68d62f8cb83c2f5b94e4b02550aa5483353` |
+| Recorded HEAD | `db8899d217d1edff0a0e480d6ab042f7ef8c0d3e` |
 | Fork remote | `fork` → `https://github.com/makselreg-beep/Cascadia-App` |
 | Active PR | [#1 — Draft: CAD check-in synchronization API and BOM sync](https://github.com/makselreg-beep/Cascadia-App/pull/1) |
 | PR base | `abelle/pdm-server` |

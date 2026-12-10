@@ -147,7 +147,11 @@ interface RequirementDetailProps {
   requirement?: Requirement
   designs?: Array<Design>
   defaultDesignId?: string
-  onSave: (requirement: Requirement, branchId?: string) => Promise<void>
+  onSave: (
+    requirement: Requirement,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onDelete?: (intent: ItemDeleteIntent) => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
@@ -276,7 +280,7 @@ export function RequirementDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -315,7 +319,7 @@ export function RequirementDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave(requirement, branchId)
+    await onSave(requirement, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
       if (editLock.heldByMe) {

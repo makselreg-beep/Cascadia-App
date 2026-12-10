@@ -279,12 +279,13 @@ describe('RequirementService — suspect links', () => {
       changeType: null,
     })
 
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: item.masterId, branchId: branch.id },
       user.id,
     )
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: branch.id,
         itemId: item.id,
         changes: { name: 'Revised on the ECO branch' },
@@ -937,12 +938,13 @@ describe('RequirementService — suspect links', () => {
       baseItemId: requirement.id,
       changeType: null,
     })
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: requirement.masterId, branchId },
       user.id,
     )
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId,
         itemId: requirement.id,
         changes: { name: 'Requirement revised alongside the part' },

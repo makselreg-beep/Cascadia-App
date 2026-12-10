@@ -31,6 +31,7 @@ import { CreateWorkspaceDialog } from '@/components/workspaces/CreateWorkspaceDi
 import { useInvalidateResources } from '@/query'
 import { designBranchesQuery } from '@/query/options/designs'
 import { itemCheckoutQuery } from '@/query/options/checkout'
+import { rememberItemCheckout } from '@/hooks/useEditLock'
 
 interface Branch {
   id: string
@@ -125,7 +126,12 @@ export function CheckoutDialog({
     setIsSubmitting(true)
     try {
       const result = await apiFetch<{
-        data: { branchItem: { currentItemId: string | null } }
+        data: {
+          branchItem: {
+            currentItemId: string | null
+            checkoutGeneration: string | null
+          }
+        }
       }>(`/api/v1/items/${itemId}/checkout`, {
         method: 'POST',
         body: JSON.stringify({ branchId: selectedBranchId }),
@@ -137,6 +143,17 @@ export function CheckoutDialog({
         `${itemNumber} has been checked out to ${branch?.name || 'branch'}`,
       )
 
+      rememberItemCheckout(
+        itemId,
+        selectedBranchId,
+        result.data.branchItem.checkoutGeneration,
+      )
+      if (result.data.branchItem.currentItemId)
+        rememberItemCheckout(
+          result.data.branchItem.currentItemId,
+          selectedBranchId,
+          result.data.branchItem.checkoutGeneration,
+        )
       await invalidate('branch-items')
       onOpenChange(false)
       onCheckoutComplete?.(
@@ -169,7 +186,12 @@ export function CheckoutDialog({
     setIsSubmitting(true)
     try {
       const result = await apiFetch<{
-        data: { branchItem: { currentItemId: string | null } }
+        data: {
+          branchItem: {
+            currentItemId: string | null
+            checkoutGeneration: string | null
+          }
+        }
       }>(`/api/v1/items/${itemId}/checkout`, {
         method: 'POST',
         body: JSON.stringify({ branchId: workspaceId }),
@@ -180,6 +202,17 @@ export function CheckoutDialog({
         `${itemNumber} has been checked out to ${workspaceName}`,
       )
 
+      rememberItemCheckout(
+        itemId,
+        workspaceId,
+        result.data.branchItem.checkoutGeneration,
+      )
+      if (result.data.branchItem.currentItemId)
+        rememberItemCheckout(
+          result.data.branchItem.currentItemId,
+          workspaceId,
+          result.data.branchItem.checkoutGeneration,
+        )
       await invalidate('workspaces', 'branch-items')
       onOpenChange(false)
       onCheckoutComplete?.(

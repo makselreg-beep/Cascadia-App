@@ -112,6 +112,41 @@ describe('CheckoutService.checkout — concurrent acquisition', () => {
       )
   }
 
+  it('returns an old release receipt without evicting a later checkout by the same user', async () => {
+    const { branchId, itemMasterId, contenders } = await contendedItem()
+    const userId = contenders[0]!.id
+    const scope = { branchId, itemMasterId }
+    const first = await CheckoutService.checkout(scope, userId)
+    expect(first.checkoutGeneration).toMatch(/^[1-9][0-9]*$/)
+    await CheckoutService.checkin(
+      itemMasterId,
+      branchId,
+      userId,
+      first.checkoutGeneration!,
+    )
+    const second = await CheckoutService.checkout(scope, userId)
+    expect(BigInt(second.checkoutGeneration!)).toBeGreaterThan(
+      BigInt(first.checkoutGeneration!),
+    )
+    await CheckoutService.checkin(
+      itemMasterId,
+      branchId,
+      userId,
+      first.checkoutGeneration!,
+    )
+    await expect(
+      CheckoutService.cancelCheckout(
+        itemMasterId,
+        branchId,
+        userId,
+        first.checkoutGeneration!,
+      ),
+    ).rejects.toThrow('Checkout generation changed')
+    expect(await rowsFor(branchId, itemMasterId)).toMatchObject([
+      { checkedOutBy: userId, checkoutGeneration: second.checkoutGeneration },
+    ])
+  })
+
   it('gives the lock to exactly one of eight simultaneous callers', async () => {
     const { branchId, itemMasterId, contenders } = await contendedItem()
 
@@ -286,7 +321,12 @@ describe('CheckoutService.checkout — concurrent acquisition', () => {
     )
     expect(held.checkedOutBy).toBe(first!.id)
 
-    await CheckoutService.cancelCheckout(itemMasterId, branchId, first!.id)
+    await CheckoutService.cancelCheckout(
+      itemMasterId,
+      branchId,
+      first!.id,
+      held.checkoutGeneration!,
+    )
 
     // Free again, so the next caller takes it — the compare-and-set must not
     // have turned a released lock into a permanent refusal.

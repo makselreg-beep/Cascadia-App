@@ -403,7 +403,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -411,6 +411,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Update the part on our branch via direct DB update to avoid complex workflow
@@ -479,7 +480,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: parent.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -487,6 +488,7 @@ describe('ConflictDetectionService', () => {
         parent.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // The branch holds a working copy carrying the structure it forked with,
@@ -719,18 +721,28 @@ describe('ConflictDetectionService', () => {
       const part = await createPartOnMain('Cross ECO Part')
 
       // Checkout and checkin to ECO 1
-      await CheckoutService.checkout(
+      const branch1Checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch1.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch1.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch1.id,
+        user.id,
+        branch1Checkout.checkoutGeneration!,
+      )
 
       // Checkout and checkin to ECO 2
-      await CheckoutService.checkout(
+      const branch2Checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch2.id },
         user2.id,
       )
-      await CheckoutService.checkin(part.masterId, branch2.id, user2.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch2.id,
+        user2.id,
+        branch2Checkout.checkoutGeneration!,
+      )
 
       const result =
         await ConflictDetectionService.detectConflictsForChangeOrder(eco1.id)
@@ -783,7 +795,7 @@ describe('ConflictDetectionService', () => {
         )
       const part = await createPartOnMain('Rebase Test Part')
 
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -791,6 +803,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get the branch item
@@ -827,7 +840,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -835,6 +848,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -904,7 +918,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -912,6 +926,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       const branchItem = takeFirst(
@@ -990,7 +1005,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -998,6 +1013,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       const branchItem = takeFirst(
@@ -1064,7 +1080,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1072,6 +1088,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -1128,7 +1145,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1136,6 +1153,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -1220,7 +1238,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1228,6 +1246,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -1295,11 +1314,16 @@ describe('ConflictDetectionService', () => {
           eco1.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const branch1Checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch1.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch1.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch1.id,
+        user.id,
+        branch1Checkout.checkoutGeneration!,
+      )
 
       // Modify ECO 1's working copy
       const [branchItem1] = await testDb.db
@@ -1322,11 +1346,16 @@ describe('ConflictDetectionService', () => {
           eco2.id,
           user2.id,
         )
-      await CheckoutService.checkout(
+      const branch2Checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch2.id },
         user2.id,
       )
-      await CheckoutService.checkin(part.masterId, branch2.id, user2.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch2.id,
+        user2.id,
+        branch2Checkout.checkoutGeneration!,
+      )
 
       // Modify ECO 2's working copy with different value
       const [branchItem2] = await testDb.db
@@ -1366,11 +1395,16 @@ describe('ConflictDetectionService', () => {
           eco1.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const branch1Checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch1.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch1.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch1.id,
+        user.id,
+        branch1Checkout.checkoutGeneration!,
+      )
 
       // Create second ECO but DON'T checkout - just add to affected items
       const eco2 = await createChangeOrder('ECO Beta')
@@ -1430,7 +1464,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1438,6 +1472,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Update branch's working copy
@@ -1514,7 +1549,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1522,6 +1557,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -1591,7 +1627,7 @@ describe('ConflictDetectionService', () => {
           changeOrder.id,
           user.id,
         )
-      await CheckoutService.checkout(
+      const changeOrderBranchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranch.id },
         user.id,
       )
@@ -1599,6 +1635,7 @@ describe('ConflictDetectionService', () => {
         part.masterId,
         changeOrderBranch.id,
         user.id,
+        changeOrderBranchCheckout.checkoutGeneration!,
       )
 
       // Get branch item
@@ -2152,11 +2189,16 @@ describe('ConflictDetectionService', () => {
         changeOrder.id,
         user.id,
       )
-      await CheckoutService.checkout(
+      const branchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch.id,
+        user.id,
+        branchCheckout.checkoutGeneration!,
+      )
 
       // Get branch item
       const branchItem = takeFirst(
@@ -2210,11 +2252,16 @@ describe('ConflictDetectionService', () => {
         changeOrder.id,
         user.id,
       )
-      await CheckoutService.checkout(
+      const branchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch.id,
+        user.id,
+        branchCheckout.checkoutGeneration!,
+      )
 
       // Get branch item before rebase
       const branchItemBefore = takeFirst(
@@ -2524,11 +2571,16 @@ describe('ConflictDetectionService', () => {
         changeOrder.id,
         user.id,
       )
-      await CheckoutService.checkout(
+      const branchCheckout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch.id },
         user.id,
       )
-      await CheckoutService.checkin(part.masterId, branch.id, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branch.id,
+        user.id,
+        branchCheckout.checkoutGeneration!,
+      )
 
       const branchItem = takeFirst(
         await testDb.db

@@ -529,7 +529,7 @@ describe('domain event emission', () => {
           ),
         )
 
-    await CheckoutService.checkout(
+    const held = await CheckoutService.checkout(
       { branchId: branch.id, itemMasterId: part.masterId! },
       user.id,
     )
@@ -542,14 +542,24 @@ describe('domain event emission', () => {
       designId,
     })
 
-    await CheckoutService.checkin(part.masterId, branch.id, user.id)
+    await CheckoutService.checkin(
+      part.masterId,
+      branch.id,
+      user.id,
+      held.checkoutGeneration!,
+    )
     expect(await eventsOf('item.checked_in')).toHaveLength(1)
 
-    await CheckoutService.checkout(
+    const reacquired = await CheckoutService.checkout(
       { branchId: branch.id, itemMasterId: part.masterId! },
       user.id,
     )
-    await CheckoutService.cancelCheckout(part.masterId, branch.id, user.id)
+    await CheckoutService.cancelCheckout(
+      part.masterId,
+      branch.id,
+      user.id,
+      reacquired.checkoutGeneration!,
+    )
     expect(await eventsOf('item.checked_out')).toHaveLength(2)
     expect(await eventsOf('item.checkout_cancelled')).toHaveLength(1)
   })
@@ -671,7 +681,7 @@ describe('domain event emission', () => {
         } as any,
         user.id,
       )
-      await CheckoutService.checkout(
+      const held = await CheckoutService.checkout(
         { branchId: branch.id, itemMasterId: part.masterId! },
         user.id,
       )
@@ -682,6 +692,7 @@ describe('domain event emission', () => {
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Renamed once' },
+          checkoutGeneration: held.checkoutGeneration!,
           commitMessage: 'First save',
         },
         user.id,
@@ -695,6 +706,7 @@ describe('domain event emission', () => {
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Renamed twice' },
+          checkoutGeneration: held.checkoutGeneration!,
           commitMessage: 'Second save',
         },
         user.id,
@@ -1030,6 +1042,10 @@ describe('domain event emission', () => {
         currentState: 'Draft',
       })
       const { workspace, item } = await lockedWorkspaceDraft('wsadopt')
+      const before = await CheckoutService.getCheckoutStatus(
+        item.masterId,
+        workspace.id,
+      )
 
       await ChangeOrderService.adoptWorkspaceItems(
         eco.id,
@@ -1040,6 +1056,23 @@ describe('domain event emission', () => {
       // The holder keeps the claim, on another branch: a check-in where the
       // row was, and a checkout where it now is.
       const [linked] = await ChangeOrderService.getChangeOrderDesigns(eco.id)
+      if (!linked?.branchId) throw new Error('Adopted branch is missing')
+      const moved = await CheckoutService.getCheckoutStatus(
+        item.masterId,
+        linked.branchId,
+      )
+      expect(moved.branchItem?.checkoutGeneration).toMatch(/^[1-9][0-9]*$/)
+      expect(moved.branchItem?.checkoutGeneration).not.toBe(
+        before.branchItem?.checkoutGeneration,
+      )
+      await expect(
+        CheckoutService.checkin(
+          item.masterId,
+          linked.branchId,
+          user.id,
+          before.branchItem?.checkoutGeneration ?? undefined,
+        ),
+      ).rejects.toThrow()
       const checkedIn = await eventsForMaster('item.checked_in', item.masterId)
       expect(checkedIn).toHaveLength(1)
       expect(checkedIn[0]!.branchId).toBe(workspace.id)
@@ -1051,7 +1084,7 @@ describe('domain event emission', () => {
       expect(
         checkedOut.some(
           (fact) =>
-            fact.branchId === linked?.branchId && fact.actorId === user.id,
+            fact.branchId === linked.branchId && fact.actorId === user.id,
         ),
       ).toBe(true)
     })

@@ -447,12 +447,13 @@ describe('VerificationService — derived verification status', () => {
       user.id,
     )
     const workingCopyOf = async (requirement: Requirement) => {
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: requirement.masterId!, branchId: branch.id },
         user.id,
       )
       await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: branch.id,
           itemId: requirement.id!,
           changes: { description: 'Edited on the branch' },

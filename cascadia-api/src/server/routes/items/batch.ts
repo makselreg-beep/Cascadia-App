@@ -231,6 +231,7 @@ app.post(
               branchId,
               commitMessage || `Batch delete: ${item.itemNumber}`,
               userId,
+              body.checkoutGenerations?.[itemId],
             )
 
             deleted.push({
@@ -333,7 +334,14 @@ app.post(
             }
 
             // Update the item using ItemService
-            const updatedItem = await ItemService.update(id, updateData, userId)
+            const updatedItem = await ItemService.update(
+              id,
+              updateData,
+              userId,
+              {
+                checkoutGeneration: body.checkoutGenerations?.[id],
+              },
+            )
             updated.push(updatedItem)
           } catch (error) {
             errors.push({

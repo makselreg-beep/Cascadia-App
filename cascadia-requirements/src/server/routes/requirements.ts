@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import type { Requirement } from '@/items/types/requirement'
@@ -126,7 +127,7 @@ app.put(
         body: requirementUpdateSchema,
         ignoreKeys: () => itemReadEchoFields('Requirement'),
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         // The schema permits `null` where the column is nullable, which the
         // Requirement interface spells as an absent optional; the service and
         // the type handler both read null as "clear the column".
@@ -134,6 +135,11 @@ app.put(
           params.id,
           body as Partial<Requirement>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { requirement }
       },

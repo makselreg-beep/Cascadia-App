@@ -79,6 +79,8 @@ export interface FileRecord {
   isCheckedOut: boolean
   checkedOutBy: string | null
   checkedOutAt: Date | null
+  checkoutGeneration?: string | null
+  checkoutExpiresAt?: Date | null
   uploadedBy: string
   uploadedAt: Date
   metadata: any

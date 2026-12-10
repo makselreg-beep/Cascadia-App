@@ -11,6 +11,7 @@ import {
 } from 'drizzle-orm'
 import { z } from 'zod'
 import { BRANCH_TYPES } from '@cascadia/commons/versioning/branch-types'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { db } from '../db'
 import {
   ITEM_CHECKED_IN,
@@ -38,7 +39,14 @@ import { RevisionService } from './RevisionService'
 import { ThreadCacheService } from './ThreadCacheService'
 import { VersionResolver } from './VersionResolver'
 import { expandSourceFieldChanges } from './software-source-changes'
-import { publishCheckoutEvent } from './checkout-locks'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+  publishCheckoutEvent,
+  recordCheckoutRelease,
+  releasedCheckout,
+} from './checkout-locks'
 import type { TransactionClient } from '../db'
 import type { commits } from '../db/schema'
 import type { FieldChange } from './CommitService'
@@ -97,6 +105,7 @@ const ignoreFields = [
   'isCurrent',
   'lockedBy',
   'lockedAt',
+  'lockGeneration',
   'isDeleted',
   'deletedAt',
   'deletedBy',
@@ -255,6 +264,7 @@ export const checkoutSchema = z.object({
 })
 
 export const saveChangesSchema = z.object({
+  checkoutGeneration: checkoutGenerationSchema.optional(),
   branchId: z.string().uuid(),
   itemId: z.string().uuid(),
   changes: z.record(z.string(), z.unknown()),
@@ -404,11 +414,24 @@ export class CheckoutService {
       }
 
       const won = await db.transaction(async (tx) => {
+        await this.assertBranchCheckoutOpen(tx, branchId)
         const claimed = await tx
           .update(branchItems)
-          .set({ checkedOutBy: userId, checkedOutAt: new Date() })
+          .set({
+            checkedOutBy: userId,
+            checkedOutAt: new Date(),
+            checkoutGeneration: nextCheckoutGeneration,
+          })
           .where(
-            and(eq(branchItems.id, row.id), isNull(branchItems.checkedOutBy)),
+            and(
+              eq(branchItems.id, row.id),
+              eq(branchItems.branchId, branchId),
+              isNull(branchItems.checkedOutBy),
+              checkoutFence(
+                branchItems.checkoutGeneration,
+                row.checkoutGeneration,
+              ),
+            ),
           )
           .returning()
         const winner = claimed.at(0)
@@ -553,6 +576,7 @@ export class CheckoutService {
     // raw 23505 — a 500 with a constraint name in it, for what is really "the
     // other tab got there first".
     const created = await db.transaction(async (tx) => {
+      await this.assertBranchCheckoutOpen(tx, validated.branchId)
       const branchItem = await tx
         .insert(branchItems)
         .values({
@@ -563,6 +587,7 @@ export class CheckoutService {
           changeType: null, // No changes yet
           checkedOutBy: userId,
           checkedOutAt: new Date(),
+          checkoutGeneration: nextCheckoutGeneration,
         })
         .onConflictDoNothing({
           target: [branchItems.branchId, branchItems.itemMasterId],
@@ -741,54 +766,80 @@ export class CheckoutService {
     itemMasterId: string,
     branchId: string,
     userId: string,
+    generation?: string,
   ): Promise<void> {
-    const branchItem = await db
-      .select()
-      .from(branchItems)
-      .where(
-        and(
-          eq(branchItems.branchId, branchId),
-          eq(branchItems.itemMasterId, itemMasterId),
-        ),
-      )
-      .limit(1)
+    await this.releaseCheckout(
+      itemMasterId,
+      branchId,
+      userId,
+      'cancel',
+      generation,
+    )
+  }
 
-    const bi = branchItem[0]
-    if (!bi) {
-      throw new NotFoundError('BranchItem', `${branchId}/${itemMasterId}`, {
-        operation: 'cancelCheckout',
-      })
-    }
-
-    if (bi.checkedOutBy !== userId) {
-      throw new ValidationError('You do not have this item checked out')
-    }
-
-    const branch = await BranchService.getById(branchId)
-    if (!branch) {
-      throw new NotFoundError('Branch', branchId, {
-        operation: 'cancelCheckout',
-      })
-    }
-
+  private static async releaseCheckout(
+    itemMasterId: string,
+    branchId: string,
+    userId: string,
+    operation: 'cancel' | 'checkin',
+    generation?: string,
+  ): Promise<void> {
     await db.transaction(async (tx) => {
-      // If no changes were made (changeType is null), remove the branchItem entirely
-      if (!bi.changeType) {
-        await tx.delete(branchItems).where(eq(branchItems.id, bi.id))
+      const receiptKey = operation + ':' + branchId
+      if (
+        await releasedCheckout(tx, itemMasterId, userId, receiptKey, generation)
+      )
+        return
+
+      const branch = await BranchService.getByIdForUpdate(branchId, tx)
+      if (!branch) throw new NotFoundError('Branch', branchId, { operation })
+      // A concurrent successful retry may have committed while we took the branch lock.
+      if (
+        await releasedCheckout(tx, itemMasterId, userId, receiptKey, generation)
+      )
+        return
+      const [row] = await tx
+        .select()
+        .from(branchItems)
+        .where(
+          and(
+            eq(branchItems.branchId, branchId),
+            eq(branchItems.itemMasterId, itemMasterId),
+          ),
+        )
+        .for('update')
+      if (!row || row.checkedOutBy !== userId) {
+        throw new ValidationError('You do not have this item checked out')
+      }
+      assertCheckoutGeneration(row.checkoutGeneration, generation)
+      const predicate = and(
+        eq(branchItems.id, row.id),
+        eq(branchItems.checkedOutBy, userId),
+        checkoutFence(branchItems.checkoutGeneration, generation),
+      )
+      if (operation === 'cancel' && !row.changeType) {
+        await tx.delete(branchItems).where(predicate)
       } else {
-        // Otherwise, just clear the checkout
         await tx
           .update(branchItems)
           .set({
             checkedOutBy: null,
             checkedOutAt: null,
+            checkoutGeneration: null,
           })
-          .where(eq(branchItems.id, bi.id))
+          .where(predicate)
       }
+      await recordCheckoutRelease(
+        tx,
+        itemMasterId,
+        userId,
+        receiptKey,
+        row.checkoutGeneration,
+      )
       await publishCheckoutEvent(
         tx,
-        ITEM_CHECKOUT_CANCELLED,
-        bi,
+        operation === 'cancel' ? ITEM_CHECKOUT_CANCELLED : ITEM_CHECKED_IN,
+        row,
         branchId,
         branch.designId,
         userId,
@@ -796,6 +847,38 @@ export class CheckoutService {
     })
   }
 
+  private static async assertSaveFence(
+    tx: TransactionClient,
+    row: typeof branchItems.$inferSelect,
+    userId: string,
+    generation?: string,
+  ) {
+    await this.assertBranchCheckoutOpen(tx, row.branchId)
+    const [current] = await tx
+      .select()
+      .from(branchItems)
+      .where(eq(branchItems.id, row.id))
+      .for('update')
+    if (
+      !current ||
+      current.branchId !== row.branchId ||
+      current.currentItemId !== row.currentItemId ||
+      current.checkedOutBy !== userId
+    ) {
+      throw new ValidationError('The item checkout changed before save')
+    }
+    assertCheckoutGeneration(current.checkoutGeneration, generation)
+  }
+
+  private static async assertBranchCheckoutOpen(
+    tx: TransactionClient,
+    branchId: string,
+  ) {
+    const branch = await BranchService.getByIdForUpdate(branchId, tx)
+    if (!branch || branch.isLocked || branch.isArchived) {
+      throw new ValidationError('The checkout branch is no longer editable')
+    }
+  }
   /**
    * The item rows for a set of ids, keyed by id, skipping nulls.
    *
@@ -1023,6 +1106,12 @@ export class CheckoutService {
     if (bi.changeType !== null) {
       return db.transaction(
         async (tx) => {
+          await this.assertSaveFence(
+            tx,
+            bi,
+            userId,
+            validated.checkoutGeneration,
+          )
           // The baseline for the history diff, read inside the transaction:
           // `item`/`extData` above were read before it opened and can be
           // stale, and the diff must compare two snapshots of the same row.
@@ -1170,11 +1259,15 @@ export class CheckoutService {
 
     const saved = await db.transaction(
       async (tx) => {
+        await this.assertSaveFence(tx, bi, userId, validated.checkoutGeneration)
         // 1. Create new item record with changes. Working copies are never
         // the released-current version (the source row keeps its isCurrent);
         // the merge flips isCurrent when the branch releases.
         const newItemData = {
           ...item,
+          lockedBy: null,
+          lockedAt: null,
+          lockGeneration: null,
           ...sanitizedChanges,
           id: undefined, // Let it generate a new ID
           revision: placeholderRevision,
@@ -1467,6 +1560,7 @@ export class CheckoutService {
         changeType: 'added',
         checkedOutBy: null,
         checkedOutAt: null,
+        checkoutGeneration: null,
       })
 
       // 5. Create commit (uses savepoint via outerTx)
@@ -1558,6 +1652,7 @@ export class CheckoutService {
     branchId: string,
     commitMessage: string,
     userId: string,
+    generation?: string,
   ): Promise<typeof commits.$inferSelect> {
     const branch = await BranchService.getById(branchId)
     if (!branch) {
@@ -1619,6 +1714,7 @@ export class CheckoutService {
         : await VersionResolver.getWorkingVersion(itemMasterId, branchId)
 
     return db.transaction(async (tx) => {
+      await this.assertBranchCheckoutOpen(tx, branchId)
       // One transaction, one row lock, both paths. The read above is stale by
       // the time this runs — another caller can take the checkout, mint the
       // row, or delete it in between — so the branch is taken from a row read
@@ -1647,6 +1743,7 @@ export class CheckoutService {
       if (locked?.checkedOutBy && locked.checkedOutBy !== userId) {
         await this.refuseLockedByAnother(locked.checkedOutBy, itemMasterId, tx)
       }
+      assertCheckoutGeneration(locked?.checkoutGeneration ?? null, generation)
 
       // If item was added on this branch, we can actually remove the branchItem
       if (locked?.changeType === 'added') {
@@ -1754,6 +1851,7 @@ export class CheckoutService {
             changeType: 'deleted',
             checkedOutBy: null,
             checkedOutAt: null,
+            checkoutGeneration: null,
           })
           .where(eq(branchItems.id, locked.id))
 
@@ -1818,12 +1916,14 @@ export class CheckoutService {
           if (won.checkedOutBy && won.checkedOutBy !== userId) {
             await this.refuseLockedByAnother(won.checkedOutBy, itemMasterId, tx)
           }
+          assertCheckoutGeneration(won.checkoutGeneration, generation)
           await tx
             .update(branchItems)
             .set({
               changeType: 'deleted',
               checkedOutBy: null,
               checkedOutAt: null,
+              checkoutGeneration: null,
             })
             .where(eq(branchItems.id, won.id))
         }
@@ -1869,50 +1969,14 @@ export class CheckoutService {
     itemMasterId: string,
     branchId: string,
     userId: string,
+    generation?: string,
   ): Promise<void> {
-    const branchItem = await db
-      .select()
-      .from(branchItems)
-      .where(
-        and(
-          eq(branchItems.branchId, branchId),
-          eq(branchItems.itemMasterId, itemMasterId),
-        ),
-      )
-      .limit(1)
-
-    const bi = branchItem[0]
-    if (!bi) {
-      throw new NotFoundError('BranchItem', `${branchId}/${itemMasterId}`, {
-        operation: 'checkin',
-      })
-    }
-
-    if (bi.checkedOutBy !== userId) {
-      throw new ValidationError('You do not have this item checked out')
-    }
-
-    const branch = await BranchService.getById(branchId)
-    if (!branch) {
-      throw new NotFoundError('Branch', branchId, { operation: 'checkin' })
-    }
-
-    await db.transaction(async (tx) => {
-      await tx
-        .update(branchItems)
-        .set({
-          checkedOutBy: null,
-          checkedOutAt: null,
-        })
-        .where(eq(branchItems.id, bi.id))
-      await publishCheckoutEvent(
-        tx,
-        ITEM_CHECKED_IN,
-        bi,
-        branchId,
-        branch.designId,
-        userId,
-      )
-    })
+    await this.releaseCheckout(
+      itemMasterId,
+      branchId,
+      userId,
+      'checkin',
+      generation,
+    )
   }
 }

@@ -15,6 +15,7 @@ import { ConflictError, ValidationError } from '@/errors'
 const mocks = vi.hoisted(() => ({
   select: vi.fn(),
   insert: vi.fn(),
+  update: vi.fn(),
   getBranch: vi.fn(),
   findItem: vi.fn(),
   getBranchItems: vi.fn(),
@@ -22,7 +23,15 @@ const mocks = vi.hoisted(() => ({
   requireFileMutation: vi.fn(),
 }))
 
-vi.mock('@/db', () => ({ db: { select: mocks.select, insert: mocks.insert } }))
+vi.mock('@/db', () => {
+  const db = {
+    select: mocks.select,
+    insert: mocks.insert,
+    update: mocks.update,
+    transaction: (callback: (tx: unknown) => unknown): unknown => callback(db),
+  }
+  return { db }
+})
 vi.mock('@/auth/access', () => ({ requireBranchAccess: mocks.getBranch }))
 vi.mock('@/vault/file-mutation-policy', () => ({
   requireItemFileMutation: vi.fn(),
@@ -38,7 +47,10 @@ vi.mock('@/services/VersionResolver', () => ({
   VersionResolver: { getBranchItems: mocks.getBranchItems },
 }))
 vi.mock('@/services/BranchService', () => ({
-  BranchService: { getMainBranch: vi.fn() },
+  BranchService: {
+    getMainBranch: vi.fn(),
+    getByIdForUpdate: async () => (await mocks.getBranch()).branch,
+  },
 }))
 vi.mock('@/services/CheckoutService', () => ({ CheckoutService: {} }))
 vi.mock('@/services/CommitService', () => ({ CommitService: {} }))
@@ -53,6 +65,7 @@ const manifest = {
   protocolVersion: 1,
   checkout: {
     checkoutId,
+    checkoutGeneration: '1',
     branchId,
     rootItemId: root.id,
     rootItemMasterId: root.masterId,
@@ -64,6 +77,8 @@ const manifest = {
 }
 const branch = { id: branchId, branchType: 'workspace', headCommitId: null }
 const checkout = {
+  id: checkoutId,
+  checkoutGeneration: '1',
   branchId,
   itemMasterId: root.masterId,
   currentItemId: root.id,
@@ -109,6 +124,7 @@ describe('CAD check-in prepare safeguards', () => {
           const result = rows.get(table) ?? []
           return Object.assign(Promise.resolve(result), {
             limit: () => Promise.resolve(result),
+            for: () => Promise.resolve(result),
           })
         },
       }),
@@ -117,6 +133,14 @@ describe('CAD check-in prepare safeguards', () => {
       values: () => ({
         returning: () =>
           Promise.resolve([{ id: randomUUID(), status: 'prepared' }]),
+      }),
+    })
+    mocks.update.mockReturnValue({
+      set: () => ({
+        where: () => ({
+          returning: () =>
+            Promise.resolve([{ id: randomUUID(), status: 'prepared' }]),
+        }),
       }),
     })
   })
@@ -151,6 +175,26 @@ describe('CAD check-in prepare safeguards', () => {
     await expect(
       CadCheckinService.upload(session.id, 'file', userId, Buffer.alloc(0)),
     ).rejects.toThrow('CAD check-in requires a working branch')
+    expect(mocks.insert).not.toHaveBeenCalled()
+  })
+
+  it('refuses to stage a file for a legacy session without a root generation', async () => {
+    const session = {
+      id: randomUUID(),
+      branchId,
+      createdBy: userId,
+      status: 'prepared',
+      rootCheckoutGeneration: null,
+      expiresAt: new Date(Date.now() + 60_000),
+    }
+    mocks.select.mockReturnValue({
+      from: () => ({
+        where: () => ({ limit: () => Promise.resolve([session]) }),
+      }),
+    })
+    await expect(
+      CadCheckinService.upload(session.id, 'file', userId, Buffer.alloc(0)),
+    ).rejects.toThrow('checkout generation')
     expect(mocks.insert).not.toHaveBeenCalled()
   })
 
@@ -214,6 +258,7 @@ describe('CAD check-in prepare safeguards', () => {
       branchId,
       createdBy: userId,
       status: 'prepared',
+      rootCheckoutGeneration: '1',
       expiresAt: new Date(Date.now() + 60_000),
       manifest,
       filePlan: {

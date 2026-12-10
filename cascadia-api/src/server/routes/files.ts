@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono'
 import { z } from 'zod'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import {
   CATEGORY_SOURCES,
   FILE_CATEGORY_VALUES,
@@ -161,7 +162,8 @@ interface BatchFileCheckoutResult {
   checkedOut: Array<{
     fileId: string
     fileName: string
-    checkedOutAt: Date
+    checkedOutAt: Date | null
+    checkoutGeneration?: string | null
   }>
   errors: Array<{
     fileId: string
@@ -189,7 +191,7 @@ app.post(
       {
         body: batchFileCheckinRequestSchema,
       },
-      async ({ body: { fileIds }, request, user }) => {
+      async ({ body: { fileIds, checkoutGenerations }, request, user }) => {
         const checkedIn: Array<{ fileId: string; fileName: string }> = []
         const errors: Array<{
           fileId: string
@@ -214,7 +216,13 @@ app.post(
             )
 
             // Checkin the file (unlock without new version)
-            await FileService.checkInFile(fileId, user.id)
+            await FileService.checkInFile(
+              fileId,
+              user.id,
+              undefined,
+              undefined,
+              { generation: checkoutGenerations?.[fileId] },
+            )
 
             checkedIn.push({
               fileId,
@@ -273,7 +281,8 @@ app.post(
         const checkedOut: Array<{
           fileId: string
           fileName: string
-          checkedOutAt: Date
+          checkedOutAt: Date | null
+          checkoutGeneration?: string | null
         }> = []
         const errors: Array<{
           fileId: string
@@ -287,12 +296,19 @@ app.post(
             const { file } = await requireFileMutation(request, fileId, user.id)
 
             // Checkout the file
-            await FileService.checkOutFile(fileId, user.id)
+            const checkout = await FileService.checkOutFile(
+              fileId,
+              user.id,
+              undefined,
+              undefined,
+              file,
+            )
 
             checkedOut.push({
               fileId,
               fileName: file.originalFileName,
-              checkedOutAt: new Date(),
+              checkedOutAt: checkout.checkedOutAt,
+              checkoutGeneration: checkout.checkoutGeneration,
             })
           } catch (error) {
             if (error instanceof Response) throw error
@@ -488,6 +504,9 @@ app.post(
       { rateLimit: 'upload' },
       async ({ request, params, user }) => {
         const { fileId } = params
+        const generation = checkoutGenerationSchema
+          .optional()
+          .parse(request.headers.get('checkout-generation') ?? undefined)
 
         // Check if multipart (new version) or just unlock
         const contentType = request.headers.get('content-type') || ''
@@ -522,6 +541,7 @@ app.post(
               user.id,
               buffer,
               metadata,
+              { generation },
             )
 
             return {
@@ -535,7 +555,9 @@ app.post(
         }
 
         // Just unlock without new version
-        await FileService.checkInFile(fileId, user.id)
+        await FileService.checkInFile(fileId, user.id, undefined, undefined, {
+          generation,
+        })
 
         return {
           success: true,
@@ -553,17 +575,37 @@ app.post(
     apiHandler<{ fileId: string }>({}, async ({ params, request, user }) => {
       const { fileId } = params
 
-      await requireFileMutation(request, fileId, user.id)
-      await FileService.checkOutFile(fileId, user.id)
+      const { file } = await requireFileMutation(request, fileId, user.id)
+      const checkout = await FileService.checkOutFile(
+        fileId,
+        user.id,
+        undefined,
+        undefined,
+        file,
+      )
 
       return {
         success: true,
         message: 'File checked out successfully',
+        checkoutGeneration: checkout.checkoutGeneration,
+        checkoutExpiresAt: checkout.checkoutExpiresAt,
       }
     }),
   ),
 )
 
+app.post(
+  '/:fileId/renew-checkout',
+  adapt(
+    apiHandler<{ fileId: string }>({}, async ({ request, params, user }) => {
+      const generation = checkoutGenerationSchema.parse(
+        request.headers.get('checkout-generation'),
+      )
+      await requireFileMutation(request, params.fileId, user.id)
+      return FileService.renewCheckout(params.fileId, user.id, generation)
+    }),
+  ),
+)
 // POST /api/files/:fileId/convert
 app.post(
   '/:fileId/convert',
@@ -1127,11 +1169,12 @@ app.post(
           await requirePermission(request, 'system', 'manage')
         }
 
-        await FileService.forceReleaseLock(
-          fileId,
-          user.id,
-          'admin-force-unlock',
-        )
+        await FileService.forceReleaseLock(fileId, user.id, {
+          ownerId: file.checkedOutBy,
+          generation: checkoutGenerationSchema
+            .optional()
+            .parse(request.headers.get('checkout-generation') ?? undefined),
+        })
 
         return { success: true, message: 'File lock released by admin' }
       },

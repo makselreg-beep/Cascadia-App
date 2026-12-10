@@ -33,18 +33,30 @@ interface SystemElementPortsPanelProps {
   /** "SE-000001 Power", for the dialogs. */
   elementLabel: string
   ports: Array<SystemPort>
+  branchId?: string
+  getCheckoutGeneration: () => string | undefined
+  requiresCheckout: boolean
   isEditable?: boolean
+}
+
+interface PortEdit {
+  port: SystemPort | null
+  elementId: string
+  branchId?: string
+  checkoutGeneration?: string
 }
 
 export function SystemElementPortsPanel({
   elementId,
   elementLabel,
   ports,
+  branchId,
+  getCheckoutGeneration,
+  requiresCheckout,
   isEditable = false,
 }: SystemElementPortsPanelProps) {
   const { handleError } = useErrorHandler()
-  // null: closed; 'new': adding; otherwise the port being edited.
-  const [editing, setEditing] = useState<SystemPort | 'new' | null>(null)
+  const [editing, setEditing] = useState<PortEdit | null>(null)
   const write = useResourceMutation({
     mutationFn: (request: { title: string; run: () => Promise<unknown> }) =>
       request.run(),
@@ -52,8 +64,59 @@ export function SystemElementPortsPanel({
     onSuccess: () => setEditing(null),
     onError: (error, request) => handleError(error, { title: request.title }),
   })
-  const base = `/api/v1/system-elements/${elementId}/ports`
   const sorted = [...ports].sort((a, b) => a.name.localeCompare(b.name))
+
+  const canWrite = (checkoutGeneration: string | undefined) => {
+    if (!isEditable) return false
+    if (requiresCheckout && !checkoutGeneration) {
+      handleError(new Error('Reopen the element checkout to edit its ports.'), {
+        title: 'Checkout required',
+      })
+      return false
+    }
+    return true
+  }
+
+  const openEditor = (port: SystemPort | null) => {
+    const checkoutGeneration = getCheckoutGeneration()
+    if (!canWrite(checkoutGeneration)) return
+    setEditing({ port, elementId, branchId, checkoutGeneration })
+  }
+
+  const submit = (
+    method: 'POST' | 'PUT' | 'DELETE',
+    title: string,
+    values?: { name: string; direction: SystemPort['direction'] },
+  ) => {
+    if (
+      !editing ||
+      editing.elementId !== elementId ||
+      editing.branchId !== branchId ||
+      !canWrite(editing.checkoutGeneration)
+    ) {
+      return
+    }
+
+    const base = `/api/v1/system-elements/${editing.elementId}/ports`
+    const path = editing.port ? `${base}/${editing.port.id}` : base
+    const url =
+      method === 'DELETE' && editing.branchId
+        ? `${path}?${new URLSearchParams({ branchId: editing.branchId })}`
+        : path
+    write.mutate({
+      title,
+      run: () =>
+        apiFetch(url, {
+          method,
+          headers: editing.checkoutGeneration
+            ? { 'checkout-generation': editing.checkoutGeneration }
+            : undefined,
+          body: values
+            ? JSON.stringify({ ...values, branchId: editing.branchId })
+            : undefined,
+        }),
+    })
+  }
 
   return (
     <Card>
@@ -69,7 +132,7 @@ export function SystemElementPortsPanel({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setEditing('new')}
+              onClick={() => openEditor(null)}
             >
               <Plus className="h-4 w-4 mr-2" />
               Add port
@@ -104,7 +167,7 @@ export function SystemElementPortsPanel({
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => setEditing(port)}
+                    onClick={() => openEditor(port)}
                     title="Edit port"
                   >
                     <Pencil className="h-4 w-4" />
@@ -116,49 +179,23 @@ export function SystemElementPortsPanel({
         )}
       </CardContent>
 
-      {editing === 'new' && (
+      {editing && (
         <PortDialog
-          title="Add port"
+          title={editing.port ? `Port ${editing.port.name}` : 'Add port'}
           elementLabel={elementLabel}
-          submitLabel="Add port"
+          existing={editing.port ?? undefined}
+          submitLabel={editing.port ? 'Save' : 'Add port'}
           busy={write.isPending}
           onClose={() => setEditing(null)}
           onSubmit={(values) =>
-            write.mutate({
-              title: 'Could not add the port',
-              run: () =>
-                apiFetch(base, {
-                  method: 'POST',
-                  body: JSON.stringify(values),
-                }),
-            })
+            editing.port
+              ? submit('PUT', 'Could not update the port', values)
+              : submit('POST', 'Could not add the port', values)
           }
-        />
-      )}
-      {editing && editing !== 'new' && (
-        <PortDialog
-          title={`Port ${editing.name}`}
-          elementLabel={elementLabel}
-          existing={editing}
-          submitLabel="Save"
-          busy={write.isPending}
-          onClose={() => setEditing(null)}
-          onSubmit={(values) =>
-            write.mutate({
-              title: 'Could not update the port',
-              run: () =>
-                apiFetch(`${base}/${editing.id}`, {
-                  method: 'PUT',
-                  body: JSON.stringify(values),
-                }),
-            })
-          }
-          onDelete={() =>
-            write.mutate({
-              title: 'Could not delete the port',
-              run: () =>
-                apiFetch(`${base}/${editing.id}`, { method: 'DELETE' }),
-            })
+          onDelete={
+            editing.port
+              ? () => submit('DELETE', 'Could not delete the port')
+              : undefined
           }
         />
       )}

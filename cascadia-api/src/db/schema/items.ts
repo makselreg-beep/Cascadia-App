@@ -19,6 +19,7 @@ import {
   varchar,
 } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
+import { checkoutGeneration } from './checkout-generations'
 import { users } from './users'
 import { designs } from './designs'
 import { programs } from './programs'
@@ -55,6 +56,7 @@ export const items = pgTable(
       .references(() => users.id),
     lockedBy: uuid('locked_by').references(() => users.id),
     lockedAt: timestamp('locked_at', { withTimezone: true }),
+    lockGeneration: checkoutGeneration('lock_generation'),
 
     // SysML Migration: Design and version context
     // Nullable at DB level because Tasks and Issues don't require a designId.

@@ -47,6 +47,7 @@ import { changeOrderAccessScopeCondition, notDeleted } from '../../db/filters'
 import { BranchService } from '../../services/BranchService'
 import { CheckoutService } from '../../services/CheckoutService'
 import {
+  nextCheckoutGeneration,
   recordLockTransfer,
   releaseBranchLocks,
 } from '../../services/checkout-locks'
@@ -1735,14 +1736,29 @@ export class ChangeOrderService {
     await this.assertEditable(changeOrderId)
 
     if (branchIds.length === 0) return
-    await db
-      .delete(branchItems)
-      .where(
-        and(
-          inArray(branchItems.branchId, branchIds),
-          eq(branchItems.itemMasterId, itemMasterId),
-        ),
-      )
+    await db.transaction(async (tx) => {
+      for (const branchId of [...new Set(branchIds)].sort()) {
+        const branch = await BranchService.getByIdForUpdate(branchId, tx)
+        if (!branch) continue
+        await releaseBranchLocks(
+          tx,
+          {
+            branchId,
+            designId: branch.designId,
+            itemMasterIds: [itemMasterId],
+          },
+          'checkout_cancelled',
+        )
+        await tx
+          .delete(branchItems)
+          .where(
+            and(
+              eq(branchItems.branchId, branchId),
+              eq(branchItems.itemMasterId, itemMasterId),
+            ),
+          )
+      }
+    })
   }
 
   /**
@@ -3540,7 +3556,10 @@ export class ChangeOrderService {
 
         const [moved] = await tx
           .update(branchItems)
-          .set({ branchId: changeOrderBranchId })
+          .set({
+            branchId: changeOrderBranchId,
+            checkoutGeneration: sql`case when ${branchItems.checkedOutBy} is not null then ${nextCheckoutGeneration} end`,
+          })
           .where(eq(branchItems.id, row.id))
           .returning()
 

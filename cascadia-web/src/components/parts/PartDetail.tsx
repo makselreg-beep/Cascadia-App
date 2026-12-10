@@ -168,6 +168,7 @@ export type PartDetailTab = string
 
 /** What a create-mode save carries besides the part itself. */
 export interface PartSaveOptions {
+  checkoutGeneration?: string
   /** Images dropped onto the form, to attach once the part exists. */
   attachments?: Array<File>
 }
@@ -192,7 +193,10 @@ interface PartDetailProps {
    * Delete the Part itself, delete it on a workspace branch, or remove it
    * from the ECO represented by the selected version context.
    */
-  onDelete?: (intent: ItemDeleteIntent) => Promise<void>
+  onDelete?: (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   /** Callback when user cancels (navigates back) */
   onCancel: () => void
   /** Whether a save operation is in progress */
@@ -481,7 +485,7 @@ export function PartDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -526,7 +530,7 @@ export function PartDetail({
       branchId,
       isCreateMode && pendingImages.length > 0
         ? { attachments: pendingImages }
-        : undefined,
+        : { checkoutGeneration: editLock.getGeneration() },
     )
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
@@ -564,7 +568,7 @@ export function PartDetail({
       cancelLabel: 'Cancel',
       variant: 'destructive',
       onConfirm: async () => {
-        await onDelete(branchActions.deleteIntent)
+        await onDelete(branchActions.deleteIntent, editLock.getGeneration())
         if (branchActions.deleteIntent.kind === 'change-order') {
           setContext({ type: 'main' })
         }

@@ -222,7 +222,7 @@ describe('AnnotationService', () => {
 
   it('refuses to let one person rewrite another person’s markup', async () => {
     const { document, file } = await createDocumentWithFile()
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: document.masterId, branchId: changeOrderBranchId },
       owner.id,
     )
@@ -242,6 +242,7 @@ describe('AnnotationService', () => {
       document.masterId,
       changeOrderBranchId,
       owner.id,
+      checkout.checkoutGeneration!,
     )
     await CheckoutService.checkout(
       { itemMasterId: document.masterId, branchId: changeOrderBranchId },
@@ -262,7 +263,7 @@ describe('AnnotationService', () => {
 
   it('lets any checkout holder delete markup that no longer applies', async () => {
     const { document, file } = await createDocumentWithFile()
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: document.masterId, branchId: changeOrderBranchId },
       owner.id,
     )
@@ -276,6 +277,7 @@ describe('AnnotationService', () => {
       document.masterId,
       changeOrderBranchId,
       owner.id,
+      checkout.checkoutGeneration!,
     )
     await CheckoutService.checkout(
       { itemMasterId: document.masterId, branchId: changeOrderBranchId },

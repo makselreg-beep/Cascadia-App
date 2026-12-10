@@ -67,11 +67,16 @@ function SoftwareDetailPage() {
 
   if (!software) return null
 
-  const handleSave = async (updated: Software) => {
+  const handleSave = async (
+    updated: Software,
+    _branchId?: string,
+    generation?: string,
+  ) => {
     if (!software.id) return
 
     await apiFetch(`/api/v1/software/${software.id}`, {
       method: 'PUT',
+      headers: generation ? { 'checkout-generation': generation } : undefined,
       body: JSON.stringify(updated),
     })
 
@@ -82,13 +87,17 @@ function SoftwareDetailPage() {
     await invalidate('software')
   }
 
-  const handleDelete = async (intent: ItemDeleteIntent) => {
+  const handleDelete = async (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => {
     if (!software.id) return
 
     await deleteItemByIntent({
       itemId: software.id,
       mainDeletePath: `/api/v1/software/${software.id}`,
       intent,
+      checkoutGeneration,
     })
 
     await invalidate('software', 'change-orders')

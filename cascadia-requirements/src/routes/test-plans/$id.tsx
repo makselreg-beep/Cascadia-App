@@ -45,7 +45,11 @@ function TestPlanDetailPage() {
 
   if (!testPlan) return null
 
-  const handleSave = async (updatedTestPlan: TestPlan, branchId?: string) => {
+  const handleSave = async (
+    updatedTestPlan: TestPlan,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => {
     if (!testPlan.id) return
 
     // `PUT /items/:id` reads branchId from the query string — a save made in
@@ -53,6 +57,9 @@ function TestPlanDetailPage() {
     const suffix = branchId ? `?branchId=${branchId}` : ''
     await apiFetch(`/api/v1/items/${testPlan.id}${suffix}`, {
       method: 'PUT',
+      headers: checkoutGeneration
+        ? { 'checkout-generation': checkoutGeneration }
+        : undefined,
       body: JSON.stringify(updatedTestPlan),
     })
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { randomUUID } from 'node:crypto'
-import { and, eq, inArray, lt, or } from 'drizzle-orm'
+import { and, eq, inArray, lt, or, sql } from 'drizzle-orm'
 import {
   buildCadBomManifest,
   diffCadBomLines,
@@ -11,7 +11,13 @@ import { cadCheckinManifestSchema } from '@cascadia/commons/vault/cad-checkin'
 import type { CadCheckinManifest } from '@cascadia/commons/vault/cad-checkin'
 import type { CadBomLine } from '@cascadia/commons/vault/cad-checkin-diff'
 import type { FileUploadMetadata } from '@/vault/storage'
+import type { TransactionClient } from '@/db'
 import { db } from '@/db'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+} from '@/services/checkout-locks'
 import {
   branchItems,
   cadCheckinSessions,
@@ -51,6 +57,7 @@ interface PlannedFile {
   baseFileId?: string
   baseFileVersion?: number
   lockAcquiredBySession?: boolean
+  generation?: string
 }
 
 interface PlannedDeletion {
@@ -69,6 +76,9 @@ interface StoredFilePlan {
 }
 
 interface SessionRow {
+  checkoutId: string
+  rootCheckoutGeneration: string | null
+  attemptGeneration: string | null
   id: string
   branchId: string
   rootItemId: string
@@ -422,7 +432,6 @@ async function validateCheckout(
   request: Request,
   userId: string,
   manifest: CadCheckinManifest,
-  allowUnlockedRoot = false,
 ) {
   const { branch } = await requireBranchAccess(
     userId,
@@ -444,8 +453,7 @@ async function validateCheckout(
     checkout.branchId !== branch.id ||
     checkout.itemMasterId !== manifest.checkout.rootItemMasterId ||
     checkout.currentItemId !== manifest.checkout.rootItemId ||
-    (checkout.checkedOutBy !== userId &&
-      !(allowUnlockedRoot && checkout.checkedOutBy === null))
+    checkout.checkedOutBy !== userId
   ) {
     throw new ConflictError(
       'The manifest does not match an active checkout owned by this user',
@@ -475,9 +483,11 @@ async function validateCheckout(
       'The checked-out root item no longer matches the manifest',
     )
   }
-  await requireItemFileMutation(request, root.id, userId, {
-    requireEditable: !allowUnlockedRoot,
-  })
+  assertCheckoutGeneration(
+    checkout.checkoutGeneration,
+    manifest.checkout.checkoutGeneration,
+  )
+  await requireItemFileMutation(request, root.id, userId)
 
   return { branch, checkout, root }
 }
@@ -490,6 +500,76 @@ function assertCadWorkingBranch(branch: { branchType: string }): void {
   }
 }
 
+async function lockCadRoot(
+  tx: TransactionClient,
+  session: {
+    checkoutId: string
+    branchId: string
+    rootItemId: string
+    rootCheckoutGeneration: string | null
+    createdBy: string
+  },
+) {
+  if (!session.rootCheckoutGeneration) {
+    throw new ConflictError(
+      'This CAD session must be prepared with a checkout generation',
+    )
+  }
+  const branch = await BranchService.getByIdForUpdate(session.branchId, tx)
+  if (
+    !branch ||
+    branch.branchType === 'main' ||
+    branch.isLocked ||
+    branch.isArchived
+  ) {
+    throw new ConflictError('The CAD check-in branch is no longer editable')
+  }
+  const [root] = await tx
+    .select({ id: branchItems.id })
+    .from(branchItems)
+    .where(
+      and(
+        eq(branchItems.id, session.checkoutId),
+        eq(branchItems.branchId, session.branchId),
+        eq(branchItems.currentItemId, session.rootItemId),
+        eq(branchItems.checkedOutBy, session.createdBy),
+        checkoutFence(
+          branchItems.checkoutGeneration,
+          session.rootCheckoutGeneration,
+        ),
+      ),
+    )
+    .for('update')
+  if (!root) throw new ConflictError('The CAD root checkout generation changed')
+}
+
+async function lockCadSession(
+  tx: TransactionClient,
+  session: SessionRow,
+  status: 'prepared' | 'finalizing',
+  allowExpired = false,
+) {
+  await lockCadRoot(tx, session)
+  const [row] = await tx
+    .select({ id: cadCheckinSessions.id })
+    .from(cadCheckinSessions)
+    .where(
+      and(
+        eq(cadCheckinSessions.id, session.id),
+        eq(cadCheckinSessions.status, status),
+        checkoutFence(
+          cadCheckinSessions.attemptGeneration,
+          session.attemptGeneration,
+        ),
+        status === 'prepared' && !allowExpired
+          ? sql`${cadCheckinSessions.expiresAt} > clock_timestamp()`
+          : undefined,
+      ),
+    )
+    .for('update')
+  if (!row)
+    throw new ConflictError('The CAD session or finalize attempt changed')
+}
 async function hasAppliedContent(
   session: SessionRow,
   plan: StoredFilePlan,
@@ -526,7 +606,7 @@ export class CadCheckinService {
         and(
           lt(cadCheckinSessions.expiresAt, new Date()),
           or(
-            eq(cadCheckinSessions.status, 'prepared'),
+            inArray(cadCheckinSessions.status, ['preparing', 'prepared']),
             and(
               eq(cadCheckinSessions.status, 'finalizing'),
               lt(
@@ -548,9 +628,13 @@ export class CadCheckinService {
         .where(
           and(
             eq(cadCheckinSessions.id, session.id),
+            checkoutFence(
+              cadCheckinSessions.attemptGeneration,
+              session.attemptGeneration,
+            ),
             lt(cadCheckinSessions.expiresAt, new Date()),
             or(
-              eq(cadCheckinSessions.status, 'prepared'),
+              inArray(cadCheckinSessions.status, ['preparing', 'prepared']),
               and(
                 eq(cadCheckinSessions.status, 'finalizing'),
                 lt(
@@ -561,10 +645,10 @@ export class CadCheckinService {
             ),
           ),
         )
-        .returning({ id: cadCheckinSessions.id })
+        .returning()
       if (!claimed) continue
 
-      const plan = session.filePlan as StoredFilePlan
+      const plan = claimed.filePlan as StoredFilePlan
       const uploads = await db
         .select()
         .from(cadCheckinUploads)
@@ -595,11 +679,18 @@ export class CadCheckinService {
       )
       await Promise.all(
         plan.files
-          .filter((file) => file.lockAcquiredBySession && file.baseFileId)
+          .filter(
+            (file) =>
+              file.lockAcquiredBySession && file.baseFileId && file.generation,
+          )
           .map((file) =>
-            FileService.checkInFile(file.baseFileId!, session.createdBy).catch(
-              () => null,
-            ),
+            FileService.checkInFile(
+              file.baseFileId!,
+              session.createdBy,
+              undefined,
+              undefined,
+              { generation: file.generation },
+            ).catch(() => null),
           ),
       )
     }
@@ -624,8 +715,9 @@ export class CadCheckinService {
       ),
     ])
     const plannedFiles: Array<PlannedFile> = []
-    const acquiredLocks: Array<string> = []
+    const acquiredLocks: Array<{ fileId: string; generation: string }> = []
     const now = new Date()
+    let reservedSessionId: string | undefined
 
     try {
       const scopeItems = await resolveBranchItems(
@@ -657,110 +749,6 @@ export class CadCheckinService {
       )
       const bomChanges = diffCadBomLines(current, proposedBom)
       refuseBomWrites(bomChanges)
-
-      await this.cleanupExpiredSessions()
-
-      for (const entry of manifest.files) {
-        if (!scopeMasterIds.has(entry.plmItemMasterId)) {
-          throw new ValidationError(
-            'A CAD file owner must be the root Part or a mapped active ' +
-              'component',
-            [{ field: 'files', message: entry.clientFileId }],
-          )
-        }
-        if (entry.sizeBytes > MAX_CAD_FILE_BYTES) {
-          throw new FileTooLargeError(MAX_CAD_FILE_BYTES, entry.sizeBytes)
-        }
-
-        const item = scopeItems.get(entry.plmItemMasterId) ?? null
-        if (!item) {
-          throw new ConflictError(
-            'A file owner is not present on the checked-out branch',
-            {
-              clientFileId: entry.clientFileId,
-              itemMasterId: entry.plmItemMasterId,
-            },
-          )
-        }
-        if (entry.plmItemId && entry.plmItemId !== item.id) {
-          throw new ConflictError(
-            'The manifest file owner item id is stale for this branch',
-            {
-              clientFileId: entry.clientFileId,
-              expectedItemId: item.id,
-              submittedItemId: entry.plmItemId,
-            },
-          )
-        }
-
-        let action: 'reuse' | 'upload' = 'upload'
-        let baseFile: Awaited<ReturnType<typeof FileService.getFileMetadata>> =
-          null
-        let lockAcquiredBySession = false
-
-        if (entry.base) {
-          baseFile = await FileService.getFileMetadata(entry.base.fileId)
-          if (
-            !baseFile ||
-            baseFile.deletedAt ||
-            !baseFile.isLatestVersion ||
-            baseFile.fileVersion !== entry.base.fileVersion ||
-            baseFile.fileHash !== entry.base.sha256
-          ) {
-            throw new ConflictError(
-              'A base File Version changed since the CAD document was opened',
-              { clientFileId: entry.clientFileId, fileId: entry.base.fileId },
-            )
-          }
-
-          const owner = await ItemService.findById(baseFile.itemId)
-          if (
-            !owner ||
-            owner.masterId !== entry.plmItemMasterId ||
-            baseFile.itemId !== item.id
-          ) {
-            throw new ValidationError(
-              'The base file does not belong to the current branch item ' +
-                'named by the manifest',
-            )
-          }
-          await requireFileAccess(entry.base.fileId, userId)
-
-          if (entry.sha256 === baseFile.fileHash) {
-            action = 'reuse'
-          } else {
-            await requireFileMutation(request, entry.base.fileId, userId)
-            if (!baseFile.isCheckedOut || baseFile.checkedOutBy !== userId) {
-              // FileService handles expired foreign locks with its normal
-              // compare-and-set checkout path; a live foreign lock is refused.
-              await FileService.checkOutFile(baseFile.id, userId)
-              acquiredLocks.push(baseFile.id)
-              lockAcquiredBySession = true
-            }
-          }
-        } else {
-          const access = await requireItemFileMutation(request, item.id, userId)
-          await requireUploadBranchContext(
-            access.item,
-            access.branch,
-            branch.id,
-          )
-        }
-
-        plannedFiles.push({
-          clientFileId: entry.clientFileId,
-          action,
-          itemId: item.id,
-          targetFileId: randomUUID(),
-          ...(entry.base
-            ? {
-                baseFileId: entry.base.fileId,
-                baseFileVersion: entry.base.fileVersion,
-                lockAcquiredBySession,
-              }
-            : {}),
-        })
-      }
 
       const plannedDeletions: Array<PlannedDeletion> = []
       for (const deleted of manifest.deletedFiles) {
@@ -802,32 +790,285 @@ export class CadCheckinService {
       }
 
       const expiresAt = new Date(now.getTime() + SESSION_TTL_MS)
-      const [session] = await db
-        .insert(cadCheckinSessions)
-        .values({
-          checkoutId: checkout.id,
-          branchId: branch.id,
-          rootItemId: manifest.checkout.rootItemId,
-          rootItemMasterId: manifest.checkout.rootItemMasterId,
-          baseCommitId: branch.headCommitId,
-          createdBy: userId,
-          status: 'prepared',
-          manifest,
-          filePlan: {
-            files: plannedFiles,
-            deletedFiles: plannedDeletions,
-            bomParentMasterIds: parentMasterIds,
-            bomBefore: current,
-            bomAfter: proposedBom,
-            bomChanges,
-          } satisfies StoredFilePlan,
-          expiresAt,
-        })
-        .returning()
+      await this.cleanupExpiredSessions()
+      if (!checkout.checkoutGeneration) {
+        throw new ConflictError(
+          'Reopen the CAD root checkout to obtain its generation',
+        )
+      }
+      const rootScope = {
+        checkoutId: checkout.id,
+        branchId: branch.id,
+        rootItemId: manifest.checkout.rootItemId,
+        rootCheckoutGeneration: checkout.checkoutGeneration,
+        createdBy: userId,
+      }
+      const reservation = await db.transaction(async (tx) => {
+        await lockCadRoot(tx, rootScope)
+        const [active] = await tx
+          .select({
+            id: cadCheckinSessions.id,
+            status: cadCheckinSessions.status,
+            expiresAt: cadCheckinSessions.expiresAt,
+            filePlan: cadCheckinSessions.filePlan,
+            sameManifest: sql<boolean>`${cadCheckinSessions.manifest} = ${JSON.stringify(manifest)}::jsonb`,
+          })
+          .from(cadCheckinSessions)
+          .where(
+            and(
+              eq(cadCheckinSessions.checkoutId, checkout.id),
+              checkoutFence(
+                cadCheckinSessions.rootCheckoutGeneration,
+                checkout.checkoutGeneration,
+              ),
+              inArray(cadCheckinSessions.status, [
+                'preparing',
+                'prepared',
+                'finalizing',
+              ]),
+            ),
+          )
+          .limit(1)
+        if (active) {
+          if (
+            active.status === 'prepared' &&
+            active.sameManifest &&
+            active.expiresAt > now
+          ) {
+            return { session: active, reused: true }
+          }
+          throw new ConflictError(
+            'A CAD session already uses this checkout generation',
+          )
+        }
+        const [created] = await tx
+          .insert(cadCheckinSessions)
+          .values({
+            ...rootScope,
+            rootItemMasterId: manifest.checkout.rootItemMasterId,
+            baseCommitId: branch.headCommitId,
+            status: 'preparing',
+            manifest,
+            filePlan: {
+              files: [],
+              deletedFiles: [],
+              bomParentMasterIds: [],
+              bomBefore: [],
+              bomAfter: [],
+              bomChanges: [],
+            } satisfies StoredFilePlan,
+            expiresAt: new Date(now.getTime() + SESSION_TTL_MS),
+          })
+          .returning()
+        if (!created) throw new ConflictError('Could not reserve a CAD session')
+        return { session: created, reused: false }
+      })
+      const reserved = reservation.session
+      if (reservation.reused) {
+        const stored = reserved.filePlan as StoredFilePlan
+        return {
+          sessionId: reserved.id,
+          status: reserved.status,
+          expiresAt: reserved.expiresAt,
+          files: stored.files.map((file) => ({
+            clientFileId: file.clientFileId,
+            action: file.action,
+            uploadRequired: file.action === 'upload',
+          })),
+          bom: {
+            changes: stored.bomChanges,
+            unresolved: proposed.unresolved,
+            issues: proposed.issues,
+          },
+        }
+      }
+      reservedSessionId = reserved.id
 
+      for (const entry of manifest.files) {
+        if (!scopeMasterIds.has(entry.plmItemMasterId)) {
+          throw new ValidationError(
+            'A CAD file owner must be the root Part or a mapped active ' +
+              'component',
+            [{ field: 'files', message: entry.clientFileId }],
+          )
+        }
+        if (entry.sizeBytes > MAX_CAD_FILE_BYTES) {
+          throw new FileTooLargeError(MAX_CAD_FILE_BYTES, entry.sizeBytes)
+        }
+
+        const item = scopeItems.get(entry.plmItemMasterId) ?? null
+        if (!item) {
+          throw new ConflictError(
+            'A file owner is not present on the checked-out branch',
+            {
+              clientFileId: entry.clientFileId,
+              itemMasterId: entry.plmItemMasterId,
+            },
+          )
+        }
+        if (entry.plmItemId && entry.plmItemId !== item.id) {
+          throw new ConflictError(
+            'The manifest file owner item id is stale for this branch',
+            {
+              clientFileId: entry.clientFileId,
+              expectedItemId: item.id,
+              submittedItemId: entry.plmItemId,
+            },
+          )
+        }
+
+        let action: 'reuse' | 'upload' = 'upload'
+        const targetFileId = randomUUID()
+        let baseFile: Awaited<ReturnType<typeof FileService.getFileMetadata>> =
+          null
+        let lockAcquiredBySession = false
+        let generation: string | undefined
+
+        if (entry.base) {
+          baseFile = await FileService.getFileMetadata(entry.base.fileId)
+          if (
+            !baseFile ||
+            baseFile.deletedAt ||
+            !baseFile.isLatestVersion ||
+            baseFile.fileVersion !== entry.base.fileVersion ||
+            baseFile.fileHash !== entry.base.sha256
+          ) {
+            throw new ConflictError(
+              'A base File Version changed since the CAD document was opened',
+              { clientFileId: entry.clientFileId, fileId: entry.base.fileId },
+            )
+          }
+
+          const owner = await ItemService.findById(baseFile.itemId)
+          if (
+            !owner ||
+            owner.masterId !== entry.plmItemMasterId ||
+            baseFile.itemId !== item.id
+          ) {
+            throw new ValidationError(
+              'The base file does not belong to the current branch item ' +
+                'named by the manifest',
+            )
+          }
+          await requireFileAccess(entry.base.fileId, userId)
+
+          if (entry.sha256 === baseFile.fileHash) {
+            action = 'reuse'
+          } else {
+            await requireFileMutation(request, entry.base.fileId, userId)
+            if (!baseFile.isCheckedOut || baseFile.checkedOutBy !== userId) {
+              // FileService handles expired foreign locks with its normal
+              // compare-and-set checkout path; a live foreign lock is refused.
+              const baseFileId = baseFile.id
+              const acquired = await FileService.checkOutFile(
+                baseFileId,
+                userId,
+                (tx) => lockCadRoot(tx, rootScope),
+                async (tx, acquiredGeneration) => {
+                  // Persist cleanup ownership with the file claim, including if
+                  // the process dies before prepare can publish its final plan.
+                  const [recorded] = await tx
+                    .update(cadCheckinSessions)
+                    .set({
+                      filePlan: sql`jsonb_set(${cadCheckinSessions.filePlan}, '{files}',
+                      ${cadCheckinSessions.filePlan}->'files' || ${JSON.stringify(
+                        [
+                          {
+                            clientFileId: entry.clientFileId,
+                            itemId: item.id,
+                            action: 'upload',
+                            targetFileId,
+                            baseFileId,
+                            lockAcquiredBySession: true,
+                            generation: acquiredGeneration,
+                          },
+                        ],
+                      )}::jsonb)`,
+                    })
+                    .where(
+                      and(
+                        eq(cadCheckinSessions.id, reserved.id),
+                        eq(cadCheckinSessions.status, 'preparing'),
+                        sql`${cadCheckinSessions.expiresAt} > clock_timestamp()`,
+                      ),
+                    )
+                    .returning({ id: cadCheckinSessions.id })
+                  if (!recorded)
+                    throw new ConflictError('The reserved CAD session expired')
+                },
+                baseFile,
+              )
+              if (!acquired.checkoutGeneration)
+                throw new ConflictError('File checkout generation is missing')
+              generation = acquired.checkoutGeneration
+              acquiredLocks.push({ fileId: baseFile.id, generation })
+              lockAcquiredBySession = true
+            } else {
+              generation = entry.base.checkoutGeneration
+              assertCheckoutGeneration(
+                baseFile.checkoutGeneration ?? null,
+                generation,
+              )
+              if (!generation)
+                throw new ConflictError(
+                  'Reopen the file checkout to obtain its generation',
+                )
+            }
+          }
+        } else {
+          const access = await requireItemFileMutation(request, item.id, userId)
+          await requireUploadBranchContext(
+            access.item,
+            access.branch,
+            branch.id,
+          )
+        }
+
+        plannedFiles.push({
+          clientFileId: entry.clientFileId,
+          action,
+          itemId: item.id,
+          targetFileId,
+          ...(entry.base
+            ? {
+                baseFileId: entry.base.fileId,
+                baseFileVersion: entry.base.fileVersion,
+                lockAcquiredBySession,
+                generation,
+              }
+            : {}),
+        })
+      }
+
+      const [session] = await db.transaction(async (tx) => {
+        await lockCadRoot(tx, rootScope)
+        return tx
+          .update(cadCheckinSessions)
+          .set({
+            status: 'prepared',
+            filePlan: {
+              files: plannedFiles,
+              deletedFiles: plannedDeletions,
+              bomParentMasterIds: parentMasterIds,
+              bomBefore: current,
+              bomAfter: proposedBom,
+              bomChanges,
+            } satisfies StoredFilePlan,
+          })
+          .where(
+            and(
+              eq(cadCheckinSessions.id, reserved.id),
+              eq(cadCheckinSessions.status, 'preparing'),
+              sql`${cadCheckinSessions.expiresAt} > clock_timestamp()`,
+            ),
+          )
+          .returning()
+      })
+      if (!session)
+        throw new ConflictError('The reserved CAD session is no longer active')
       return {
-        sessionId: session!.id,
-        status: session!.status,
+        sessionId: session.id,
+        status: session.status,
         expiresAt,
         files: plannedFiles.map((file) => ({
           clientFileId: file.clientFileId,
@@ -843,10 +1084,23 @@ export class CadCheckinService {
     } catch (error) {
       // A failed prepare must not strand file locks it acquired itself.
       await Promise.all(
-        acquiredLocks.map((fileId) =>
-          FileService.checkInFile(fileId, userId).catch(() => null),
+        acquiredLocks.map(({ fileId, generation }) =>
+          FileService.checkInFile(fileId, userId, undefined, undefined, {
+            generation,
+          }).catch(() => null),
         ),
       )
+      if (reservedSessionId) {
+        await db
+          .update(cadCheckinSessions)
+          .set({ status: 'aborted' })
+          .where(
+            and(
+              eq(cadCheckinSessions.id, reservedSessionId),
+              eq(cadCheckinSessions.status, 'preparing'),
+            ),
+          )
+      }
       throw error
     }
   }
@@ -866,6 +1120,7 @@ export class CadCheckinService {
     const { branch } = await requireBranchAccess(userId, session.branchId)
     assertCadWorkingBranch(branch)
 
+    await db.transaction((tx) => lockCadSession(tx, session, 'prepared'))
     const manifest = asManifest(session.manifest)
     const plan = session.filePlan as StoredFilePlan
     const planned = plan.files.find(
@@ -929,17 +1184,20 @@ export class CadCheckinService {
       if (storedSize !== bytes.length) {
         throw new ValidationError('Staged upload size verification failed')
       }
-      const [inserted] = await db
-        .insert(cadCheckinUploads)
-        .values({
-          sessionId,
-          clientFileId,
-          storagePath,
-          fileSize: bytes.length,
-          fileHash: hash,
-        })
-        .onConflictDoNothing()
-        .returning()
+      const [inserted] = await db.transaction(async (tx) => {
+        await lockCadSession(tx, session, 'prepared')
+        return tx
+          .insert(cadCheckinUploads)
+          .values({
+            sessionId,
+            clientFileId,
+            storagePath,
+            fileSize: bytes.length,
+            fileHash: hash,
+          })
+          .onConflictDoNothing()
+          .returning()
+      })
 
       if (!inserted) {
         const [raced] = await db
@@ -992,51 +1250,20 @@ export class CadCheckinService {
     if (session.status === 'finalized') {
       const { branch } = await requireBranchAccess(userId, session.branchId)
       assertCadWorkingBranch(branch)
-      // A prior finalize may have committed the session but failed while
-      // releasing the root checkout. Retry that release only when the lock
-      // still belongs to this session: a later checkout by the same user must
-      // never be cleared by replaying an old finalize request.
-      const manifest = asManifest(session.manifest)
-      const [checkout] = await db
-        .select()
-        .from(branchItems)
-        .where(
-          and(
-            eq(branchItems.branchId, session.branchId),
-            eq(branchItems.itemMasterId, session.rootItemMasterId),
-          ),
-        )
-        .limit(1)
-
-      let checkoutReleased =
-        !checkout ||
-        checkout.checkedOutBy !== userId ||
-        !checkout.checkedOutAt ||
-        checkout.checkedOutAt > session.createdAt
-
-      if (
-        checkout &&
-        checkout.checkedOutBy === userId &&
-        checkout.checkedOutAt &&
-        checkout.checkedOutAt <= session.createdAt
-      ) {
+      let checkoutReleased = false
+      if (session.rootCheckoutGeneration) {
         try {
           await CheckoutService.checkin(
-            manifest.checkout.rootItemMasterId,
+            session.rootItemMasterId,
             session.branchId,
             userId,
+            session.rootCheckoutGeneration,
           )
           checkoutReleased = true
         } catch {
-          const [current] = await db
-            .select({ checkedOutBy: branchItems.checkedOutBy })
-            .from(branchItems)
-            .where(eq(branchItems.id, checkout.id))
-            .limit(1)
-          checkoutReleased = !current || current.checkedOutBy !== userId
+          // COMMIT is durable; a new checkout generation belongs to its holder.
         }
       }
-
       return {
         success: true,
         alreadyFinalized: true,
@@ -1044,6 +1271,10 @@ export class CadCheckinService {
         checkoutReleased,
       }
     }
+    if (!session.rootCheckoutGeneration)
+      throw new ConflictError(
+        'Reprepare this legacy CAD session with a checkout generation',
+      )
     const priorPlan = session.filePlan as StoredFilePlan
     refuseBomWrites(priorPlan.bomChanges)
     const hasApplied = await hasAppliedContent(session, priorPlan)
@@ -1051,11 +1282,19 @@ export class CadCheckinService {
 
     const [claimed] = await db
       .update(cadCheckinSessions)
-      .set({ status: 'finalizing', updatedAt: new Date() })
+      .set({
+        status: 'finalizing',
+        attemptGeneration: nextCheckoutGeneration,
+        updatedAt: new Date(),
+      })
       .where(
         and(
           eq(cadCheckinSessions.id, sessionId),
           eq(cadCheckinSessions.createdBy, userId),
+          checkoutFence(
+            cadCheckinSessions.attemptGeneration,
+            session.attemptGeneration,
+          ),
           or(
             eq(cadCheckinSessions.status, 'prepared'),
             and(
@@ -1075,16 +1314,13 @@ export class CadCheckinService {
       )
     }
     session = claimed
+    const guard = (tx: TransactionClient) =>
+      lockCadSession(tx, claimed, 'finalizing')
 
     try {
       const manifest = asManifest(session.manifest)
       const plan = session.filePlan as StoredFilePlan
-      const { branch } = await validateCheckout(
-        request,
-        userId,
-        manifest,
-        hasApplied,
-      )
+      const { branch } = await validateCheckout(request, userId, manifest)
       if (branch.headCommitId !== session.baseCommitId) {
         throw new ConflictError(
           'The branch HEAD changed after CAD check-in prepare',
@@ -1308,7 +1544,11 @@ export class CadCheckinService {
             userId,
             upload.data,
             metadata,
-            { newFileId: planned.targetFileId },
+            {
+              newFileId: planned.targetFileId,
+              generation: planned.generation,
+              guard,
+            },
           )
         } else {
           const access = await requireItemFileMutation(
@@ -1330,6 +1570,7 @@ export class CadCheckinService {
             allowDuplicates: true,
             skipCommit: true,
             fileId: planned.targetFileId,
+            guard,
           })
         }
         if (!result) {
@@ -1338,15 +1579,18 @@ export class CadCheckinService {
             { clientFileId: planned.clientFileId },
           )
         }
-        await db
-          .update(cadCheckinUploads)
-          .set({ appliedFileId: result.id, appliedAt: new Date() })
-          .where(
-            and(
-              eq(cadCheckinUploads.sessionId, sessionId),
-              eq(cadCheckinUploads.clientFileId, planned.clientFileId),
-            ),
-          )
+        await db.transaction(async (tx) => {
+          await guard(tx)
+          await tx
+            .update(cadCheckinUploads)
+            .set({ appliedFileId: result.id, appliedAt: new Date() })
+            .where(
+              and(
+                eq(cadCheckinUploads.sessionId, sessionId),
+                eq(cadCheckinUploads.clientFileId, planned.clientFileId),
+              ),
+            )
+        })
         addFieldChange(
           planned.itemId,
           planned.baseFileId ? 'file_checked_in' : 'file_attached',
@@ -1370,6 +1614,7 @@ export class CadCheckinService {
 
       let commitId: string | null = null
       await db.transaction(async (tx) => {
+        await guard(tx)
         if (plan.deletedFiles.length > 0) {
           const lockedBranch = await BranchService.getByIdForUpdate(
             branch.id,
@@ -1443,6 +1688,7 @@ export class CadCheckinService {
           manifest.checkout.rootItemMasterId,
           branch.id,
           userId,
+          session.rootCheckoutGeneration ?? undefined,
         )
       } catch {
         checkoutReleased = false
@@ -1469,6 +1715,10 @@ export class CadCheckinService {
           and(
             eq(cadCheckinSessions.id, sessionId),
             eq(cadCheckinSessions.status, 'finalizing'),
+            checkoutFence(
+              cadCheckinSessions.attemptGeneration,
+              claimed.attemptGeneration,
+            ),
           ),
         )
       throw error
@@ -1490,10 +1740,6 @@ export class CadCheckinService {
     }
 
     const plan = session.filePlan as StoredFilePlan
-    const uploads = await db
-      .select()
-      .from(cadCheckinUploads)
-      .where(eq(cadCheckinUploads.sessionId, sessionId))
     if (await hasAppliedContent(session, plan)) {
       throw new ConflictError(
         'This session has already applied content; ' +
@@ -1501,22 +1747,34 @@ export class CadCheckinService {
       )
     }
 
-    const [aborted] = await db
-      .update(cadCheckinSessions)
-      .set({ status: 'aborted', updatedAt: new Date() })
-      .where(
-        and(
-          eq(cadCheckinSessions.id, sessionId),
-          eq(cadCheckinSessions.status, 'prepared'),
-        ),
-      )
-      .returning({ id: cadCheckinSessions.id })
+    const [aborted] = await db.transaction(async (tx) => {
+      if (session.rootCheckoutGeneration)
+        await lockCadSession(tx, session, 'prepared', true)
+      return tx
+        .update(cadCheckinSessions)
+        .set({ status: 'aborted', updatedAt: new Date() })
+        .where(
+          and(
+            eq(cadCheckinSessions.id, sessionId),
+            eq(cadCheckinSessions.status, 'prepared'),
+            checkoutFence(
+              cadCheckinSessions.attemptGeneration,
+              session.attemptGeneration,
+            ),
+          ),
+        )
+        .returning({ id: cadCheckinSessions.id })
+    })
     if (!aborted) {
       throw new ConflictError(
         'The CAD check-in session changed state; it was not aborted',
       )
     }
 
+    const uploads = await db
+      .select()
+      .from(cadCheckinUploads)
+      .where(eq(cadCheckinUploads.sessionId, sessionId))
     const storage = await FileService.getStorage()
     await Promise.all(
       uploads.map((upload) =>
@@ -1525,9 +1783,18 @@ export class CadCheckinService {
     )
     await Promise.all(
       plan.files
-        .filter((file) => file.lockAcquiredBySession && file.baseFileId)
+        .filter(
+          (file) =>
+            file.lockAcquiredBySession && file.baseFileId && file.generation,
+        )
         .map((file) =>
-          FileService.checkInFile(file.baseFileId!, userId).catch(() => null),
+          FileService.checkInFile(
+            file.baseFileId!,
+            userId,
+            undefined,
+            undefined,
+            { generation: file.generation },
+          ).catch(() => null),
         ),
     )
 

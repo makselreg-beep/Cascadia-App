@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono'
 import { z } from 'zod'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { tagged } from '../../adapter'
 import type { items } from '@/db/schema'
 import { NotFoundError, ValidationError } from '@/errors'
@@ -23,6 +24,7 @@ const app = new Hono()
 
 /** Body of the single-item checkout lifecycle routes. */
 const checkoutBranchBodySchema = z.object({
+  checkoutGeneration: checkoutGenerationSchema.optional(),
   branchId: z.string().uuid(),
 })
 
@@ -43,6 +45,7 @@ interface BatchCheckoutResult {
     itemId: string
     masterId: string
     branchItemId: string
+    checkoutGeneration?: string | null
   }>
   errors: Array<{
     itemId: string
@@ -95,7 +98,12 @@ app.post(
           }
 
           // Check in the item (release checkout but keep changes)
-          await CheckoutService.checkin(item.masterId, branchId, user.id)
+          await CheckoutService.checkin(
+            item.masterId,
+            branchId,
+            user.id,
+            body.checkoutGenerations?.[itemId],
+          )
 
           checkedIn.push({
             itemId,
@@ -149,6 +157,7 @@ app.post(
         itemId: string
         masterId: string
         branchItemId: string
+        checkoutGeneration?: string | null
       }> = []
       const errors: Array<{
         itemId: string
@@ -197,6 +206,7 @@ app.post(
             itemId,
             masterId: item.masterId,
             branchItemId: branchItem.id,
+            checkoutGeneration: branchItem.checkoutGeneration,
           })
         } catch (error) {
           errors.push({
@@ -252,7 +262,12 @@ app.post(
         // Check access to branch/design
         await requireBranchAccess(user.id, branchId)
 
-        await CheckoutService.cancelCheckout(item.masterId, branchId, user.id)
+        await CheckoutService.cancelCheckout(
+          item.masterId,
+          branchId,
+          user.id,
+          body.checkoutGeneration,
+        )
 
         return { success: true }
       },
@@ -285,7 +300,12 @@ app.post(
         // Check access to branch/design
         await requireBranchAccess(user.id, branchId)
 
-        await CheckoutService.checkin(item.masterId, branchId, user.id)
+        await CheckoutService.checkin(
+          item.masterId,
+          branchId,
+          user.id,
+          body.checkoutGeneration,
+        )
 
         return { success: true }
       },
@@ -483,7 +503,14 @@ app.delete(
       // Check access to branch/design (parity with the other checkout routes)
       await requireBranchAccess(user.id, branchId)
 
-      await CheckoutService.cancelCheckout(item.masterId, branchId, user.id)
+      await CheckoutService.cancelCheckout(
+        item.masterId,
+        branchId,
+        user.id,
+        checkoutGenerationSchema
+          .optional()
+          .parse(url.searchParams.get('checkoutGeneration') ?? undefined),
+      )
 
       return { success: true }
     }),

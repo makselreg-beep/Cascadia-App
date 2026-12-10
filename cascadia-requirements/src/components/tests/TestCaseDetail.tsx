@@ -144,7 +144,11 @@ interface TestCaseDetailProps {
   designs?: Array<Design>
   defaultDesignId?: string
   defaultTestPlanId?: string
-  onSave: (testCase: TestCase, branchId?: string) => Promise<void>
+  onSave: (
+    testCase: TestCase,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onDelete?: () => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
@@ -307,7 +311,7 @@ export function TestCaseDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -349,7 +353,7 @@ export function TestCaseDetail({
         ? context.branchId
         : undefined
     const dataToSave = { ...testCase, steps }
-    await onSave(dataToSave, branchId)
+    await onSave(dataToSave, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
       if (editLock.heldByMe) {

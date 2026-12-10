@@ -2134,6 +2134,9 @@ export class ChangeOrderMergeService {
                     .insert(items)
                     .values({
                       ...currentItem,
+                      lockedBy: null,
+                      lockedAt: null,
+                      lockGeneration: null,
                       id: undefined,
                       revision: newRevision,
                       // Free lifecycles define no release action: their items
@@ -2272,6 +2275,9 @@ export class ChangeOrderMergeService {
                       .insert(items)
                       .values({
                         ...currentItem,
+                        lockedBy: null,
+                        lockedAt: null,
+                        lockGeneration: null,
                         id: undefined,
                         revision: newRevision,
                         state: lifecycleStates.reviseState ?? currentItem.state,
@@ -2362,6 +2368,23 @@ export class ChangeOrderMergeService {
                 // branch added retires that row outright — and soft-deletes
                 // its working copy — rather than restamping it 'deleted'.
                 if (bi.baseItemId) {
+                  const [mainTracking] = await tx
+                    .select({
+                      checkedOutBy: branchItems.checkedOutBy,
+                    })
+                    .from(branchItems)
+                    .where(
+                      and(
+                        eq(branchItems.branchId, mainBranch.id),
+                        eq(branchItems.itemMasterId, bi.itemMasterId),
+                      ),
+                    )
+                    .for('update')
+                  if (mainTracking?.checkedOutBy) {
+                    throw new ValidationError(
+                      'Check in the main item before releasing its deletion',
+                    )
+                  }
                   await tx
                     .update(items)
                     .set({
@@ -2938,6 +2961,7 @@ export class ChangeOrderMergeService {
       'isCurrent',
       'lockedBy',
       'lockedAt',
+      'lockGeneration',
       'isDeleted',
       'deletedAt',
       'deletedBy',

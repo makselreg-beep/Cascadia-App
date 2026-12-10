@@ -77,6 +77,7 @@ const SERVER_ASSIGNED = new Set([
   'modifiedBy',
   'lockedBy',
   'lockedAt',
+  'lockGeneration',
 ])
 
 const members: Array<z.ZodObject> = CREATABLE_TYPES.map(([, def]) => {

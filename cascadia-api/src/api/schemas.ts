@@ -11,6 +11,7 @@
  * Follows the pattern established in ProgramService and DesignService.
  */
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { ITEM_TYPE_DEFINITIONS } from '@cascadia/commons/items/item-type-definitions'
 import { z } from 'zod'
 import {
@@ -544,6 +545,9 @@ export const batchUpdateItemSchema = z.object({
 })
 
 export const batchUpdateRequestSchema = z.object({
+  checkoutGenerations: z
+    .record(z.string().uuid(), checkoutGenerationSchema)
+    .optional(),
   items: z.array(batchUpdateItemSchema).min(1, 'At least one item is required'),
   branchId: z.string().uuid().optional(),
   commitMessage: z.string().max(500).optional(),
@@ -553,6 +557,9 @@ export const batchUpdateRequestSchema = z.object({
  * Schema for batch delete operations.
  */
 export const batchDeleteRequestSchema = z.object({
+  checkoutGenerations: z
+    .record(z.string().uuid(), checkoutGenerationSchema)
+    .optional(),
   itemIds: z
     .array(z.string().uuid())
     .min(1, 'At least one item ID is required'),
@@ -574,6 +581,9 @@ export const batchCheckoutRequestSchema = z.object({
  * Schema for batch checkin operations (CAD workflow support).
  */
 export const batchCheckinRequestSchema = z.object({
+  checkoutGenerations: z
+    .record(z.string().uuid(), checkoutGenerationSchema)
+    .optional(),
   itemIds: z
     .array(z.string().uuid())
     .min(1, 'At least one item ID is required'),
@@ -596,6 +606,9 @@ export const batchFileCheckoutRequestSchema = z.object({
  * Note: New versions must be uploaded individually via the single file checkin endpoint.
  */
 export const batchFileCheckinRequestSchema = z.object({
+  checkoutGenerations: z
+    .record(z.string().uuid(), checkoutGenerationSchema)
+    .optional(),
   // The cap was a hand-rolled check in the handler; here it names the field.
   fileIds: z
     .array(z.string().uuid())

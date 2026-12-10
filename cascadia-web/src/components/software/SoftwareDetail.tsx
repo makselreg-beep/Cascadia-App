@@ -178,8 +178,15 @@ interface SoftwareDetailProps {
   software?: Software
   designs?: Array<Design>
   defaultDesignId?: string
-  onSave: (software: Software, branchId?: string) => Promise<void>
-  onDelete?: (intent: ItemDeleteIntent) => Promise<void>
+  onSave: (
+    software: Software,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
+  onDelete?: (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
   activeTab?: SoftwareDetailTab
@@ -314,7 +321,7 @@ export function SoftwareDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -355,7 +362,11 @@ export function SoftwareDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave({ ...software, attributes }, branchId)
+    await onSave(
+      { ...software, attributes },
+      branchId,
+      editLock.getGeneration(),
+    )
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
       if (editLock.heldByMe) {
@@ -397,7 +408,7 @@ export function SoftwareDetail({
       cancelLabel: 'Cancel',
       variant: 'destructive',
       onConfirm: async () => {
-        await onDelete(branchActions.deleteIntent)
+        await onDelete(branchActions.deleteIntent, editLock.getGeneration())
         if (branchActions.deleteIntent.kind === 'change-order') {
           setContext({ type: 'main' })
         }
@@ -958,6 +969,7 @@ export function SoftwareDetail({
                 itemId={current.id}
                 canImport={!sourceReadOnlyReason}
                 canEdit={!sourceReadOnlyReason}
+                getCheckoutGeneration={editLock.getGeneration}
                 readOnlyReason={sourceReadOnlyReason}
               />
             )}

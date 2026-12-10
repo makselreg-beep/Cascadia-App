@@ -15,9 +15,10 @@ import {
   varchar,
 } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
+import { checkoutGeneration } from './checkout-generations'
 import { users } from './users'
 import { items } from './items'
-import { branches, branchItems } from './versioning'
+import { branchItems, branches } from './versioning'
 import type { AnyPgColumn } from 'drizzle-orm/pg-core'
 import type { OptionApplicability } from '@cascadia/commons/types/variants'
 
@@ -45,6 +46,8 @@ export const vaultFiles = pgTable(
     isCheckedOut: boolean('is_checked_out').notNull().default(false), // Lock status
     checkedOutBy: uuid('checked_out_by').references(() => users.id),
     checkedOutAt: timestamp('checked_out_at', { withTimezone: true }),
+    checkoutGeneration: checkoutGeneration('checkout_generation'),
+    checkoutExpiresAt: timestamp('checkout_expires_at', { withTimezone: true }),
     uploadedBy: uuid('uploaded_by')
       .notNull()
       .references(() => users.id),
@@ -215,6 +218,8 @@ export const cadCheckinSessions = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     finalizedAt: timestamp('finalized_at', { withTimezone: true }),
     finalCommitId: uuid('final_commit_id'),
+    rootCheckoutGeneration: checkoutGeneration('root_checkout_generation'),
+    attemptGeneration: checkoutGeneration('attempt_generation'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),

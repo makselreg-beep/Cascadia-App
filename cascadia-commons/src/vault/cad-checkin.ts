@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { z } from 'zod'
+import { checkoutGenerationSchema } from '../services/types/checkout-generation'
 import { optionConditionSchema } from '../types/variants'
 
 /**
@@ -32,6 +33,7 @@ export const CAD_CHECKIN_FILE_ROLES = [
 export const cadCheckinFileBaseSchema = z.object({
   fileId: uuidSchema,
   fileVersion: z.number().int().positive(),
+  checkoutGeneration: checkoutGenerationSchema.optional(),
   sha256: sha256Schema,
 })
 
@@ -98,6 +100,7 @@ export const cadCheckinManifestSchema = z
     checkout: z.object({
       /** Opaque session ID issued by the PLM checkout/prepare endpoint. */
       checkoutId: uuidSchema,
+      checkoutGeneration: checkoutGenerationSchema.optional(),
       branchId: uuidSchema,
       rootItemId: uuidSchema,
       rootItemMasterId: uuidSchema,

@@ -103,6 +103,7 @@ const IGNORED_COMPARISON_FIELDS = [
   'isCurrent',
   'lockedBy',
   'lockedAt',
+  'lockGeneration',
   'isDeleted',
   'deletedAt',
   'deletedBy',
@@ -1117,6 +1118,9 @@ export class ConflictDetectionService {
             .insert(items)
             .values({
               ...(mergedData as typeof items.$inferInsert),
+              lockedBy: null,
+              lockedAt: null,
+              lockGeneration: null,
               id: undefined,
               masterId: bi.itemMasterId,
               revision: RevisionService.getWorkingRevision(bi.branchId),
@@ -1280,6 +1284,9 @@ export class ConflictDetectionService {
             .insert(items)
             .values({
               ...(mergedData as typeof items.$inferInsert),
+              lockedBy: null,
+              lockedAt: null,
+              lockGeneration: null,
               id: undefined, // Generate new ID
               masterId: bi.itemMasterId,
               // Branch-scoped working revision - see rebaseItem

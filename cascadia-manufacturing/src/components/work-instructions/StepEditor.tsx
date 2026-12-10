@@ -627,11 +627,13 @@ export function StepEditor({
   const pendingUpdatesRef = useRef(
     new Map<
       string,
-      { timer: NodeJS.Timeout; data: Partial<WorkInstructionStep> }
+      {
+        timer: NodeJS.Timeout
+        data: Partial<WorkInstructionStep>
+        submit: StepEditorProps['onUpdateStep']
+      }
     >(),
   )
-  const onUpdateStepRef = useRef(onUpdateStep)
-  onUpdateStepRef.current = onUpdateStep
 
   const toggleExpand = (stepId: string) => {
     setExpandedSteps((prev) => {
@@ -656,14 +658,16 @@ export function StepEditor({
       if (pending) clearTimeout(pending.timer)
 
       const merged = { ...pending?.data, ...data }
+      // This callback carries the checkout token of the edit being queued.
+      const submit = pending?.submit ?? onUpdateStep
       const timer = setTimeout(() => {
         pendingUpdatesRef.current.delete(stepId)
-        void onUpdateStepRef.current(stepId, merged)
+        void submit(stepId, merged)
       }, 500)
 
-      pendingUpdatesRef.current.set(stepId, { timer, data: merged })
+      pendingUpdatesRef.current.set(stepId, { timer, data: merged, submit })
     },
-    [],
+    [onUpdateStep],
   )
 
   // Leaving the editor inside the debounce window sends what is pending now
@@ -671,9 +675,9 @@ export function StepEditor({
   useEffect(() => {
     const pendingUpdates = pendingUpdatesRef.current
     return () => {
-      for (const [stepId, { timer, data }] of pendingUpdates) {
+      for (const [stepId, { timer, data, submit }] of pendingUpdates) {
         clearTimeout(timer)
-        void onUpdateStepRef.current(stepId, data)
+        void submit(stepId, data)
       }
       pendingUpdates.clear()
     }

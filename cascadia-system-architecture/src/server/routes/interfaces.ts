@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import type { InterfaceItem } from '@/items/types/interface'
 import { tagged } from '@/server/adapter'
@@ -47,7 +48,7 @@ app.put(
         body: interfaceUpdateSchema,
         ignoreKeys: () => itemReadEchoFields('Interface'),
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         // The schema permits `null` where the column is nullable, which the
         // interface spells as an absent optional; the type handler reads null
         // as "clear the column".
@@ -55,6 +56,11 @@ app.put(
           params.id,
           body as Partial<InterfaceItem>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { interface: iface }
       },

@@ -2,6 +2,29 @@
 
 Last reconciled: 2026-12-10
 
+PR 2 is in local development on `feature/cad-checkin-sync`. The published base
+is `6e60ab09afe832a2b3e9b08d565b422dd13efc9d`. Migration 0019 is present in
+the worktree and has not been applied. End-to-end rollout remains gated on
+verifying the checkout race tests against an authorized PostgreSQL target.
+The resumed review closed additional paths through file checkout and deletion,
+branch tracking removal, ECO conflict resolution, and batch editing. The
+repeated offline run passed 31 CAD tests and one browser hook test. The
+repository typecheck and scoped ESLint passed. Checkout
+and CAD race tests, migration 0019 and full UI workflows await verification.
+System Architecture's three port endpoints forward the checkout generation
+to the item write guard. The System Element detail panel also forwards the
+generation captured when its port dialog opens. The block diagram likewise
+captures generations per element and creates ports for interface connections
+through the fenced port endpoints before linking their IDs. A failed link can
+leave ports behind. The server's separate inline `newPort` path still does
+not forward generations for other callers.
+Manufacturing operation, step and part attachment mutations check checkout
+generations in their writing transactions. Delayed step and attachment edits
+retain the originating session's generation. Output attachment promotion and
+the instruction's design update commit together. PostgreSQL verification is
+pending.
+Scope and verification details are in the development log.
+
 The P0 protective restrictions are recorded in this commit, based on the synchronized
 fork snapshot `178cca8831fc907f3be8ad365b3446af0ddffbec`. CAD Check-in now
 rejects `main`, blocks BOM writes pending shared writer serialization, and

@@ -1,13 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
-import { useCallback } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { VersionContext } from '@/hooks/useVersionContext'
 import { apiFetch } from '@/api/client'
 import { authSessionQuery, itemEditContextQuery } from '@/query'
 import { itemCheckoutQuery } from '@/query/options/checkout'
 
+function itemCheckoutKey(itemId: string, branchId: string) {
+  return 'cascadia:checkout:' + branchId + ':' + itemId
+}
+
+export function rememberItemCheckout(
+  itemId: string,
+  branchId: string,
+  generation?: string | null,
+) {
+  if (generation)
+    sessionStorage.setItem(itemCheckoutKey(itemId, branchId), generation)
+}
+
+export function rememberedItemCheckout(itemId: string, branchId: string) {
+  return sessionStorage.getItem(itemCheckoutKey(itemId, branchId)) ?? undefined
+}
 export interface EditLockStatus {
   isCheckedOut: boolean
   checkedOutBy?: { id: string; name: string | null; email: string }
@@ -95,6 +111,14 @@ export function useEditLock({
       : context.type === 'main'
         ? (editContext?.lockBranchId ?? undefined)
         : undefined
+  const key =
+    itemId && lockBranchId ? itemCheckoutKey(itemId, lockBranchId) : undefined
+  const captured = useRef<{ key: string; generation?: string } | null>(null)
+  useEffect(() => {
+    captured.current = key
+      ? { key, generation: sessionStorage.getItem(key) ?? undefined }
+      : null
+  }, [key])
 
   const {
     data: checkoutStatus,
@@ -118,38 +142,91 @@ export function useEditLock({
     if (!itemId || !lockBranchId) {
       throw new Error('No editable branch available for checkout')
     }
-    await apiFetch(`/api/v1/items/${itemId}/checkout`, {
+    const { data: result } = await apiFetch<{
+      data: {
+        branchItem: {
+          currentItemId: string | null
+          checkoutGeneration: string | null
+        }
+      }
+    }>(`/api/v1/items/${itemId}/checkout`, {
       method: 'POST',
       body: JSON.stringify({ branchId: lockBranchId }),
     })
+    rememberItemCheckout(
+      itemId,
+      lockBranchId,
+      result.branchItem.checkoutGeneration,
+    )
+    captured.current = {
+      key: itemCheckoutKey(itemId, lockBranchId),
+      generation: result.branchItem.checkoutGeneration ?? undefined,
+    }
+    if (result.branchItem.currentItemId)
+      rememberItemCheckout(
+        result.branchItem.currentItemId,
+        lockBranchId,
+        result.branchItem.checkoutGeneration,
+      )
     await refreshStatus()
   }, [itemId, lockBranchId, refreshStatus])
 
+  const getGeneration = useCallback(
+    () =>
+      captured.current?.key === key ? captured.current?.generation : undefined,
+    [key],
+  )
   /** Release the lock keeping changes (leaving edit mode after save). */
   const checkin = useCallback(async () => {
     if (!itemId || !lockBranchId) return
+    const generation = getGeneration()
     try {
       await apiFetch(`/api/v1/items/${itemId}/checkin`, {
         method: 'POST',
-        body: JSON.stringify({ branchId: lockBranchId }),
+        body: JSON.stringify({
+          branchId: lockBranchId,
+          checkoutGeneration: generation,
+        }),
       })
+      const releasedKey = itemCheckoutKey(itemId, lockBranchId)
+      if (sessionStorage.getItem(releasedKey) === generation)
+        sessionStorage.removeItem(releasedKey)
+      if (
+        captured.current?.key === releasedKey &&
+        captured.current.generation === generation
+      ) {
+        captured.current = null
+      }
     } finally {
       await refreshStatus()
     }
-  }, [itemId, lockBranchId, refreshStatus])
+  }, [itemId, lockBranchId, refreshStatus, getGeneration])
 
   /** Release the lock discarding the checkout (cancelling edit mode). */
   const cancel = useCallback(async () => {
     if (!itemId || !lockBranchId) return
+    const generation = getGeneration()
     try {
       await apiFetch(`/api/v1/items/${itemId}/cancel-checkout`, {
         method: 'POST',
-        body: JSON.stringify({ branchId: lockBranchId }),
+        body: JSON.stringify({
+          branchId: lockBranchId,
+          checkoutGeneration: generation,
+        }),
       })
+      const releasedKey = itemCheckoutKey(itemId, lockBranchId)
+      if (sessionStorage.getItem(releasedKey) === generation)
+        sessionStorage.removeItem(releasedKey)
+      if (
+        captured.current?.key === releasedKey &&
+        captured.current.generation === generation
+      ) {
+        captured.current = null
+      }
     } finally {
       await refreshStatus()
     }
-  }, [itemId, lockBranchId, refreshStatus])
+  }, [itemId, lockBranchId, refreshStatus, getGeneration])
 
   const holder = status?.checkedOutBy
   const heldByMe = !!(
@@ -163,6 +240,7 @@ export function useEditLock({
     : undefined
 
   return {
+    getGeneration,
     /** The branch the edit lock lives on for this context (if any) */
     lockBranchId,
     /** Whether a direct lock can be taken in this context */

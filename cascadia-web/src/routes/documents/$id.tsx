@@ -45,11 +45,16 @@ function DocumentDetailPage() {
 
   if (!document) return null
 
-  const handleSave = async (updatedDocument: Document) => {
+  const handleSave = async (
+    updatedDocument: Document,
+    _branchId?: string,
+    generation?: string,
+  ) => {
     if (!document.id) return
 
     await apiFetch(`/api/v1/documents/${document.id}`, {
       method: 'PUT',
+      headers: generation ? { 'checkout-generation': generation } : undefined,
       body: JSON.stringify(updatedDocument),
     })
 
@@ -60,13 +65,17 @@ function DocumentDetailPage() {
     await invalidate('documents')
   }
 
-  const handleDelete = async (intent: ItemDeleteIntent) => {
+  const handleDelete = async (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => {
     if (!document.id) return
 
     await deleteItemByIntent({
       itemId: document.id,
       mainDeletePath: `/api/v1/documents/${document.id}`,
       intent,
+      checkoutGeneration,
     })
 
     await invalidate('documents', 'change-orders')

@@ -49,11 +49,18 @@ function RequirementDetailPage() {
 
   if (!requirement) return null
 
-  const handleSave = async (updatedRequirement: Requirement) => {
+  const handleSave = async (
+    updatedRequirement: Requirement,
+    _branchId?: string,
+    checkoutGeneration?: string,
+  ) => {
     if (!requirement.id) return
 
     await apiFetch(`/api/v1/requirements/${requirement.id}`, {
       method: 'PUT',
+      headers: checkoutGeneration
+        ? { 'checkout-generation': checkoutGeneration }
+        : undefined,
       body: JSON.stringify(updatedRequirement),
     })
 

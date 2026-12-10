@@ -31,7 +31,7 @@ import {
   ValidationError,
 } from '../errors'
 import { ItemService } from '../items/services/ItemService'
-import { CheckoutService } from './CheckoutService'
+import { assertCheckoutGeneration } from './checkout-locks'
 import { VersionResolver } from './VersionResolver'
 import { diffManifestEntries } from './software-source-changes'
 import type { ManifestDiffEntry } from './software-source-changes'
@@ -97,9 +97,13 @@ export class SoftwareSourceService {
     itemId: string,
     files: Array<SourceFileInput>,
     userId: string,
-    options?: { replace?: boolean },
+    options?: { replace?: boolean; checkoutGeneration?: string },
   ): Promise<ImportResult> {
-    const softwareItem = await this.getEditableSoftware(itemId, userId)
+    const softwareItem = await this.getEditableSoftware(
+      itemId,
+      userId,
+      options?.checkoutGeneration,
+    )
     if (softwareItem.draftManifestId) {
       throw new ValidationError(
         'This item has uncommitted draft changes. Commit or discard the draft before importing.',
@@ -172,6 +176,7 @@ export class SoftwareSourceService {
       itemId,
       { manifestId: manifest.id },
       userId,
+      { checkoutGeneration: options?.checkoutGeneration },
     )
 
     return {
@@ -191,7 +196,7 @@ export class SoftwareSourceService {
     itemId: string,
     zipData: Buffer,
     userId: string,
-    options?: { replace?: boolean },
+    options?: { replace?: boolean; checkoutGeneration?: string },
   ): Promise<ImportResult> {
     let entries: Record<string, Uint8Array>
     try {
@@ -237,8 +242,13 @@ export class SoftwareSourceService {
     path: string,
     data: Buffer,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<{ item: Software; manifest: SoftwareManifest; path: string }> {
-    const item = await this.getEditableSoftware(itemId, userId)
+    const item = await this.getEditableSoftware(
+      itemId,
+      userId,
+      checkoutGeneration,
+    )
     const normalized = this.normalizePath(path)
     if (data.length > MAX_FILE_SIZE) {
       throw new ValidationError(
@@ -258,7 +268,12 @@ export class SoftwareSourceService {
       return this.createManifest(Array.from(merged.values()), userId, tx)
     })
 
-    const updated = await this.setDraft(itemId, manifest.id, userId)
+    const updated = await this.setDraft(
+      itemId,
+      manifest.id,
+      userId,
+      checkoutGeneration,
+    )
     return { item: updated, manifest, path: normalized }
   }
 
@@ -267,8 +282,13 @@ export class SoftwareSourceService {
     itemId: string,
     path: string,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<{ item: Software; manifest: SoftwareManifest }> {
-    const item = await this.getEditableSoftware(itemId, userId)
+    const item = await this.getEditableSoftware(
+      itemId,
+      userId,
+      checkoutGeneration,
+    )
     const normalized = this.normalizePath(path)
 
     const baseEntries = await this.getEffectiveEntries(item)
@@ -286,7 +306,12 @@ export class SoftwareSourceService {
       ),
     )
 
-    const updated = await this.setDraft(itemId, manifest.id, userId)
+    const updated = await this.setDraft(
+      itemId,
+      manifest.id,
+      userId,
+      checkoutGeneration,
+    )
     return { item: updated, manifest }
   }
 
@@ -300,8 +325,13 @@ export class SoftwareSourceService {
     fromPath: string,
     toPath: string,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<{ item: Software; manifest: SoftwareManifest; path: string }> {
-    const item = await this.getEditableSoftware(itemId, userId)
+    const item = await this.getEditableSoftware(
+      itemId,
+      userId,
+      checkoutGeneration,
+    )
     const from = this.normalizePath(fromPath)
     const to = this.normalizePath(toPath)
 
@@ -324,19 +354,32 @@ export class SoftwareSourceService {
       ),
     )
 
-    const updated = await this.setDraft(itemId, manifest.id, userId)
+    const updated = await this.setDraft(
+      itemId,
+      manifest.id,
+      userId,
+      checkoutGeneration,
+    )
     return { item: updated, manifest, path: to }
   }
 
   /** Throw away the item's uncommitted draft. */
-  static async discardDraft(itemId: string, userId: string): Promise<Software> {
-    const item = await this.getEditableSoftware(itemId, userId)
+  static async discardDraft(
+    itemId: string,
+    userId: string,
+    checkoutGeneration?: string,
+  ): Promise<Software> {
+    const item = await this.getEditableSoftware(
+      itemId,
+      userId,
+      checkoutGeneration,
+    )
     if (!item.draftManifestId) return item
     return ItemService.update<Software>(
       itemId,
       { draftManifestId: null },
       userId,
-      { skipCommit: true },
+      { skipCommit: true, checkoutGeneration },
     )
   }
 
@@ -349,11 +392,16 @@ export class SoftwareSourceService {
     itemId: string,
     message: string,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<{ item: Software; manifest: SoftwareManifest | null }> {
     if (!message.trim()) {
       throw new ValidationError('A commit message is required')
     }
-    const item = await this.getEditableSoftware(itemId, userId)
+    const item = await this.getEditableSoftware(
+      itemId,
+      userId,
+      checkoutGeneration,
+    )
     if (!item.draftManifestId) {
       throw new ValidationError('No draft changes to commit')
     }
@@ -362,7 +410,7 @@ export class SoftwareSourceService {
       itemId,
       { manifestId: item.draftManifestId, draftManifestId: null },
       userId,
-      { commitMessage: message.trim() },
+      { commitMessage: message.trim(), checkoutGeneration },
     )
     const manifest = updated.manifestId
       ? await this.getManifestById(updated.manifestId)
@@ -378,6 +426,7 @@ export class SoftwareSourceService {
   private static async getEditableSoftware(
     itemId: string,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<Software> {
     const item = await ItemService.findById(itemId)
     if (!item) {
@@ -427,11 +476,13 @@ export class SoftwareSourceService {
         )
       }
       if (!bi?.checkedOutBy) {
-        await CheckoutService.checkout(
-          { itemMasterId: item.masterId, branchId: branchInfo.branchId },
-          userId,
+        throw new ResourceLockedError(
+          item.itemNumber,
+          'check out the item before editing its source',
+          { operation: 'editSource', itemId },
         )
       }
+      assertCheckoutGeneration(bi.checkoutGeneration, checkoutGeneration)
     }
 
     return softwareItem
@@ -450,9 +501,11 @@ export class SoftwareSourceService {
     itemId: string,
     draftManifestId: string,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<Software> {
     return ItemService.update<Software>(itemId, { draftManifestId }, userId, {
       skipCommit: true,
+      checkoutGeneration,
     })
   }
 

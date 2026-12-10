@@ -364,7 +364,7 @@ describe('CheckoutService', () => {
   describe('cancelCheckout', () => {
     it('removes checkout when no changes made', async () => {
       const part = await createReleasedPart()
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         {
           itemMasterId: part.masterId,
           branchId: changeOrderBranchId,
@@ -376,6 +376,7 @@ describe('CheckoutService', () => {
         part.masterId,
         changeOrderBranchId,
         user.id,
+        checkout.checkoutGeneration!,
       )
 
       const status = await CheckoutService.getCheckoutStatus(
@@ -610,7 +611,7 @@ describe('CheckoutService', () => {
 
     it('still allows editing items already in scope while locked', async () => {
       const part = await createReleasedPart()
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
@@ -621,6 +622,7 @@ describe('CheckoutService', () => {
       // work on it - reviewers fix the scope, engineers keep refining.
       const saved = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'Refined during review' },
@@ -755,13 +757,14 @@ describe('CheckoutService', () => {
   describe('saveChanges', () => {
     it('leaves the released version as the only current one', async () => {
       const part = await createReleasedPart()
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'Edited on branch' },
@@ -785,13 +788,14 @@ describe('CheckoutService', () => {
 
     it('supports repeated saves on the same branch', async () => {
       const part = await createReleasedPart()
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'First edit' },
@@ -810,6 +814,7 @@ describe('CheckoutService', () => {
       // row with the same (itemNumber, revision, designId, itemType).
       const second = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: afterFirst.branchItem!.currentItemId!,
           changes: { name: 'Second edit' },
@@ -844,12 +849,13 @@ describe('CheckoutService', () => {
         )
 
       for (const branchId of [changeOrderBranchId, otherBranch.id]) {
-        await CheckoutService.checkout(
+        const checkout = await CheckoutService.checkout(
           { itemMasterId: part.masterId, branchId },
           user.id,
         )
         await CheckoutService.saveChanges(
           {
+            checkoutGeneration: checkout.checkoutGeneration!,
             branchId,
             itemId: part.id,
             changes: { name: `Edited on ${branchId}` },
@@ -874,7 +880,7 @@ describe('CheckoutService', () => {
   describe('checkin', () => {
     it('clears checkedOutBy but keeps branchItem', async () => {
       const part = await createReleasedPart()
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         {
           itemMasterId: part.masterId,
           branchId: changeOrderBranchId,
@@ -882,7 +888,12 @@ describe('CheckoutService', () => {
         user.id,
       )
 
-      await CheckoutService.checkin(part.masterId, changeOrderBranchId, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        changeOrderBranchId,
+        user.id,
+        checkout.checkoutGeneration!,
+      )
 
       const status = await CheckoutService.getCheckoutStatus(
         part.masterId,
@@ -1457,13 +1468,18 @@ describe('CheckoutService', () => {
       const part = await createReleasedPart()
 
       // First checkout
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       // Checkin
-      await CheckoutService.checkin(part.masterId, changeOrderBranchId, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        changeOrderBranchId,
+        user.id,
+        checkout.checkoutGeneration!,
+      )
 
       // Re-checkout should succeed
       const reCheckout = await CheckoutService.checkout(
@@ -1478,13 +1494,18 @@ describe('CheckoutService', () => {
       const part = await createReleasedPart()
 
       // First user checkout
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       // First user checkin
-      await CheckoutService.checkin(part.masterId, changeOrderBranchId, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        changeOrderBranchId,
+        user.id,
+        checkout.checkoutGeneration!,
+      )
 
       // Second user checkout should succeed after checkin
       const newCheckout = await CheckoutService.checkout(
@@ -1499,7 +1520,7 @@ describe('CheckoutService', () => {
       const part = await createReleasedPart()
 
       // First checkout
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
@@ -1509,6 +1530,7 @@ describe('CheckoutService', () => {
         part.masterId,
         changeOrderBranchId,
         user.id,
+        checkout.checkoutGeneration!,
       )
 
       // Re-checkout should succeed
@@ -1679,7 +1701,9 @@ describe('CheckoutService', () => {
       expect(branchItem.checkedOutBy).toBe(user.id)
 
       // Lock holder edits fine; another user is excluded
-      await ItemService.update(draft.id, { name: 'Locked edit' }, user.id)
+      await ItemService.update(draft.id, { name: 'Locked edit' }, user.id, {
+        checkoutGeneration: branchItem.checkoutGeneration!,
+      })
       await expect(
         ItemService.update(draft.id, { name: 'Stomped' }, otherUser.id),
       ).rejects.toThrow(ResourceLockedError)
@@ -1689,6 +1713,7 @@ describe('CheckoutService', () => {
         draft.masterId,
         mainBranchId,
         user.id,
+        branchItem.checkoutGeneration!,
       )
       const updated = await ItemService.update(
         draft.id,
@@ -1799,13 +1824,14 @@ describe('CheckoutService', () => {
     it('first save creates a branch-local working copy; the released row is untouched', async () => {
       const part = await createReleasedPart({ name: 'Original Name' })
 
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       const first = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'Branch Edit' },
@@ -1846,12 +1872,13 @@ describe('CheckoutService', () => {
         createdBy: user.id,
       })
 
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: parent.masterId, branchId: changeOrderBranchId },
         user.id,
       )
       const saved = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: parent.id,
           changes: { name: 'Renamed Assembly' },
@@ -1873,13 +1900,14 @@ describe('CheckoutService', () => {
     it('subsequent saves update the working copy in place (no revision collision)', async () => {
       const part = await createReleasedPart()
 
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       const first = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'Edit 1' },
@@ -1890,6 +1918,7 @@ describe('CheckoutService', () => {
 
       const second = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: first.item.id,
           changes: { name: 'Edit 2' },
@@ -1913,13 +1942,14 @@ describe('CheckoutService', () => {
         changeOrderBranchId,
         user.id,
       )
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: changeOrderBranchId },
         user.id,
       )
 
       const saved = await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: changeOrderBranchId,
           itemId: part.id,
           changes: { name: 'Branch Edit' },

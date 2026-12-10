@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { tagged } from '../adapter'
 import type { Document } from '@cascadia/commons/items/types/document'
@@ -47,11 +48,16 @@ app.put(
       },
       // The schema permits `null` where the column is nullable, which the
       // Document interface spells as an absent optional.
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         const document = await ItemService.update<Document>(
           params.id,
           body as Partial<Document>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { document }
       },

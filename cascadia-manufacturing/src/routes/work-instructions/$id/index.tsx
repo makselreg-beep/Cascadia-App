@@ -28,6 +28,7 @@ import type {
   WorkInstructionWithSteps,
 } from '@/items/types/work-instruction'
 import type { WorkOrderInstructionStatus } from '@/items/types/work-order'
+import { rememberedItemCheckout } from '@/hooks/useEditLock'
 import { PageContainer } from '@/components/layout'
 import { PartAttachmentPanel } from '@/components/work-instructions/PartAttachmentPanel'
 import { OperationEditor } from '@/components/work-instructions/OperationEditor'
@@ -147,6 +148,8 @@ function WorkInstructionDetailView({
   // button acquires it, Done releases it. Content mutations without the lock
   // are rejected by the server, so the page never starts in edit mode.
   const [isEditing, setIsEditing] = useState(false)
+  const [checkoutGeneration, setCheckoutGeneration] = useState<string>()
+  const [checkoutBranchId, setCheckoutBranchId] = useState<string>()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [checkoutDialogOpen, setCheckoutDialogOpen] = useState(false)
   const [autoEditAttempted, setAutoEditAttempted] = useState(false)
@@ -236,10 +239,14 @@ function WorkInstructionDetailView({
     }
 
     try {
-      await apiFetch(`/api/v1/items/${workInstruction.id}/checkout`, {
+      const { data } = await apiFetch<{
+        data: { branchItem: { checkoutGeneration: string | null } }
+      }>(`/api/v1/items/${workInstruction.id}/checkout`, {
         method: 'POST',
         body: JSON.stringify({ branchId: ctx.lockBranchId }),
       })
+      setCheckoutGeneration(data.branchItem.checkoutGeneration ?? undefined)
+      setCheckoutBranchId(ctx.lockBranchId)
     } catch (error) {
       handleError(error, { title: 'Cannot edit work instruction' })
       void loadEditContext()
@@ -250,20 +257,26 @@ function WorkInstructionDetailView({
   }, [editContext, loadEditContext, workInstruction.id, handleError])
 
   const handleStopEditing = useCallback(async () => {
-    const ctx = editContext
-    if (ctx?.lockBranchId && workInstruction.id) {
+    // Changing the output part can move the instruction into a different
+    // design. Release the checkout in the branch where it was acquired.
+    if (checkoutBranchId && workInstruction.id) {
       try {
         // cancel-checkout clears the lock; if nothing was changed it also
         // removes the empty branch row (content edits are already saved)
         await apiFetch(`/api/v1/items/${workInstruction.id}/cancel-checkout`, {
           method: 'POST',
-          body: JSON.stringify({ branchId: ctx.lockBranchId }),
+          body: JSON.stringify({
+            branchId: checkoutBranchId,
+            checkoutGeneration,
+          }),
         })
       } catch {
         // Lock release is best-effort; the user can re-enter edit mode
       }
     }
     void loadEditContext()
+    setCheckoutGeneration(undefined)
+    setCheckoutBranchId(undefined)
     setIsEditing(false)
     // Cancelling the checkout is not a local change: it clears the lock, and
     // when nothing was edited it also deletes the branch row and the
@@ -273,7 +286,13 @@ function WorkInstructionDetailView({
     // pages kept offering a branch that no longer exists. Name all three
     // resources so the caches that hold them go stale together.
     await invalidate('work-instructions', 'branches', 'items')
-  }, [editContext, loadEditContext, workInstruction.id, invalidate])
+  }, [
+    checkoutBranchId,
+    loadEditContext,
+    workInstruction.id,
+    invalidate,
+    checkoutGeneration,
+  ])
 
   // After a CheckoutDialog revise-checkout, the working copy lives on the
   // chosen branch — navigate to it in edit mode.
@@ -294,6 +313,11 @@ function WorkInstructionDetailView({
     } catch {
       // Fall through to editing in place
     }
+    if (workInstruction.id)
+      setCheckoutGeneration(
+        rememberedItemCheckout(workInstruction.id, branchId),
+      )
+    setCheckoutBranchId(branchId)
     void loadEditContext()
     setIsEditing(true)
   }
@@ -332,6 +356,9 @@ function WorkInstructionDetailView({
       // `null` — omitting it would leave the stored value in place.
       await apiFetch(`/api/v1/work-instructions/${workInstruction.id}`, {
         method: 'PUT',
+        headers: checkoutGeneration
+          ? { 'checkout-generation': checkoutGeneration }
+          : undefined,
         body: JSON.stringify({
           name: data.name || null,
           description: data.description || null,
@@ -391,9 +418,16 @@ function WorkInstructionDetailView({
   // rejecting promise there would be an unhandled rejection. Each wrapper
   // therefore reports the failure and resolves.
   const addStep = useResourceMutation({
-    mutationFn: (stepData: Partial<WorkInstructionStep>) =>
+    mutationFn: ({
+      stepData,
+      generation,
+    }: {
+      stepData: Partial<WorkInstructionStep>
+      generation: string | undefined
+    }) =>
       apiFetch(`/api/v1/work-instructions/${workInstruction.id}/steps`, {
         method: 'POST',
+        headers: generation ? { 'checkout-generation': generation } : undefined,
         body: JSON.stringify(stepData),
       }),
     invalidates: ['work-instructions'],
@@ -403,14 +437,19 @@ function WorkInstructionDetailView({
     mutationFn: ({
       stepId,
       data,
+      generation,
     }: {
       stepId: string
       data: Partial<WorkInstructionStep>
+      generation: string | undefined
     }) =>
       apiFetch(
         `/api/v1/work-instructions/${workInstruction.id}/steps/${stepId}`,
         {
           method: 'PUT',
+          headers: generation
+            ? { 'checkout-generation': generation }
+            : undefined,
           body: JSON.stringify(data),
         },
       ),
@@ -418,19 +457,37 @@ function WorkInstructionDetailView({
   })
 
   const deleteStep = useResourceMutation({
-    mutationFn: (stepId: string) =>
+    mutationFn: ({
+      stepId,
+      generation,
+    }: {
+      stepId: string
+      generation: string | undefined
+    }) =>
       apiFetch(
         `/api/v1/work-instructions/${workInstruction.id}/steps/${stepId}`,
-        { method: 'DELETE' },
+        {
+          method: 'DELETE',
+          headers: generation
+            ? { 'checkout-generation': generation }
+            : undefined,
+        },
       ),
     invalidates: ['work-instructions'],
     onSuccess: () => showSuccess('Step deleted', 'The step has been removed'),
   })
 
   const reorderSteps = useResourceMutation({
-    mutationFn: (reordered: Array<{ id: string; orderIndex: number }>) =>
+    mutationFn: ({
+      reordered,
+      generation,
+    }: {
+      reordered: Array<{ id: string; orderIndex: number }>
+      generation: string | undefined
+    }) =>
       apiFetch(`/api/v1/work-instructions/${workInstruction.id}/steps`, {
         method: 'PUT',
+        headers: generation ? { 'checkout-generation': generation } : undefined,
         body: JSON.stringify({ steps: reordered }),
       }),
     invalidates: ['work-instructions'],
@@ -439,23 +496,27 @@ function WorkInstructionDetailView({
   const handleAddStep = useCallback(
     async (stepData: Partial<WorkInstructionStep>) => {
       try {
-        await addStep.mutateAsync(stepData)
+        await addStep.mutateAsync({ stepData, generation: checkoutGeneration })
       } catch (error) {
         handleError(error, { title: 'Failed to add step' })
       }
     },
-    [addStep.mutateAsync, handleError],
+    [addStep.mutateAsync, checkoutGeneration, handleError],
   )
 
   const handleUpdateStep = useCallback(
     async (stepId: string, data: Partial<WorkInstructionStep>) => {
       try {
-        await updateStep.mutateAsync({ stepId, data })
+        await updateStep.mutateAsync({
+          stepId,
+          data,
+          generation: checkoutGeneration,
+        })
       } catch (error) {
         handleError(error, { title: 'Failed to update step' })
       }
     },
-    [updateStep.mutateAsync, handleError],
+    [updateStep.mutateAsync, checkoutGeneration, handleError],
   )
 
   const handleDeleteStep = useCallback(
@@ -468,33 +529,40 @@ function WorkInstructionDetailView({
         variant: 'destructive',
         onConfirm: async () => {
           try {
-            await deleteStep.mutateAsync(stepId)
+            await deleteStep.mutateAsync({
+              stepId,
+              generation: checkoutGeneration,
+            })
           } catch (error) {
             handleError(error, { title: 'Failed to delete step' })
           }
         },
       })
     },
-    [deleteStep.mutateAsync, handleError, confirm],
+    [deleteStep.mutateAsync, checkoutGeneration, handleError, confirm],
   )
 
   const handleReorderSteps = useCallback(
     async (reorderedSteps: Array<{ id: string; orderIndex: number }>) => {
       try {
-        await reorderSteps.mutateAsync(reorderedSteps)
+        await reorderSteps.mutateAsync({
+          reordered: reorderedSteps,
+          generation: checkoutGeneration,
+        })
       } catch (error) {
         handleError(error, { title: 'Failed to reorder steps' })
       }
     },
-    [reorderSteps.mutateAsync, handleError],
+    [reorderSteps.mutateAsync, checkoutGeneration, handleError],
   )
 
   // The "organize steps into operations" hint below creates the first
   // operation; OperationEditor owns every operation write once one exists.
   const addFirstOperation = useResourceMutation({
-    mutationFn: () =>
+    mutationFn: (generation: string | undefined) =>
       apiFetch(`/api/v1/work-instructions/${workInstruction.id}/operations`, {
         method: 'POST',
+        headers: generation ? { 'checkout-generation': generation } : undefined,
         body: JSON.stringify({ title: 'New Operation' }),
       }),
     invalidates: ['work-instructions'],
@@ -647,9 +715,11 @@ function WorkInstructionDetailView({
             <>
               {hasOperations ? (
                 <OperationEditor
+                  key={checkoutGeneration}
                   operations={operations}
                   steps={steps}
                   workInstructionId={workInstruction.id ?? ''}
+                  checkoutGeneration={checkoutGeneration}
                   onAddStep={handleAddStep}
                   onUpdateStep={handleUpdateStep}
                   onDeleteStep={handleDeleteStep}
@@ -663,6 +733,7 @@ function WorkInstructionDetailView({
                 />
               ) : (
                 <StepEditor
+                  key={checkoutGeneration}
                   steps={steps}
                   workInstructionId={workInstruction.id ?? ''}
                   onAddStep={handleAddStep}
@@ -683,7 +754,9 @@ function WorkInstructionDetailView({
                     <button
                       className="text-sky-600 dark:text-sky-400 hover:underline"
                       disabled={addFirstOperation.isPending}
-                      onClick={() => addFirstOperation.mutate()}
+                      onClick={() =>
+                        addFirstOperation.mutate(checkoutGeneration)
+                      }
                     >
                       Add an operation
                     </button>
@@ -826,7 +899,9 @@ function WorkInstructionDetailView({
 
         <TabsContent value="parts" className="mt-6">
           <PartAttachmentPanel
+            key={checkoutGeneration}
             workInstructionId={workInstruction.id ?? ''}
+            checkoutGeneration={checkoutGeneration}
             readOnly={!isEditing}
             onError={(error) =>
               handleError(error, { title: 'Part attachment error' })

@@ -27,6 +27,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest'
 import { Hono } from 'hono'
 import { asc, eq } from 'drizzle-orm'
@@ -37,10 +38,15 @@ import { TestDatabase } from '@/__tests__/helpers/db'
 import { insertTestUserWithRole } from '@/__tests__/fixtures/users'
 import { ItemService } from '@/items/services/ItemService'
 import { DesignService } from '@/services/DesignService'
+import { BranchService } from '@/services/BranchService'
+import { CheckoutService } from '@/services/CheckoutService'
 import { SessionManager } from '@/auth/session'
 import { permissionService } from '@/auth/permission-service'
 import { programMembers, programs } from '@/db/schema'
-import { workInstructionOperations } from '@/db/schema/manufacturing'
+import {
+  workInstructionOperations,
+  workInstructionSteps,
+} from '@/db/schema/manufacturing'
 import { takeFirst } from '@/db/take-first'
 
 import '@/items/registerItemTypes.server'
@@ -103,10 +109,20 @@ describe('work instruction operations reorder', () => {
     await testDb.rollback()
   })
 
-  function request(path: string, method: string, body?: unknown) {
+  function request(
+    path: string,
+    method: string,
+    body?: unknown,
+    generation?: string,
+  ) {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+    })
+    if (generation) headers.set('checkout-generation', generation)
     return app.request(path, {
       method,
-      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
@@ -163,6 +179,25 @@ describe('work instruction operations reorder', () => {
       .from(workInstructionOperations)
       .where(eq(workInstructionOperations.workInstructionId, workInstructionId))
       .orderBy(asc(workInstructionOperations.orderIndex))
+  }
+
+  async function failBeforeCommit(send: () => Response | Promise<Response>) {
+    const database = testDb.db
+    const transaction = database.transaction.bind(database)
+    const fault = vi
+      .spyOn(database, 'transaction')
+      .mockImplementationOnce((write) =>
+        transaction(async (tx) => {
+          await write(tx)
+          throw new Error('Injected operation transaction failure')
+        }),
+      )
+    try {
+      expect((await send()).status).toBe(500)
+      expect(fault).toHaveBeenCalledTimes(1)
+    } finally {
+      fault.mockRestore()
+    }
   }
 
   it('leaves operations belonging to another work instruction untouched', async () => {
@@ -227,5 +262,184 @@ describe('work instruction operations reorder', () => {
       data: { operations: Array<{ id: string; orderIndex: number }> }
     }
     expect(body.data.operations.map((op) => op.id)).toEqual(expected)
+  })
+
+  it('fences stale reorder and delete, and clears step links when current checkout deletes', async () => {
+    const wi = await createWorkInstruction('WI fenced', ['Cut', 'Pack'])
+    const [operation, remaining] = await persistedOperations(wi.id)
+    if (!operation || !remaining)
+      throw new Error('Work instruction operations missing')
+    const step = takeFirst(
+      await testDb.db
+        .insert(workInstructionSteps)
+        .values({
+          workInstructionId: wi.id,
+          operationId: remaining.id,
+          orderIndex: 0,
+        })
+        .returning(),
+    )
+    const item = await ItemService.findById(wi.id)
+    const branch = await BranchService.getMainBranch(designId)
+    if (!item || !branch)
+      throw new Error('Work instruction or main branch missing')
+    const scope = { itemMasterId: item.masterId, branchId: branch.id }
+    const old = await CheckoutService.checkout(scope, admin.id)
+    await CheckoutService.checkin(
+      item.masterId,
+      branch.id,
+      admin.id,
+      old.checkoutGeneration!,
+    )
+    const current = await CheckoutService.checkout(scope, admin.id)
+    const base = `/api/v1/work-instructions/${wi.id}/operations`
+    const order = {
+      operations: [
+        { id: operation.id, orderIndex: 1 },
+        { id: remaining.id, orderIndex: 0 },
+      ],
+    }
+    const stepRow = async () =>
+      takeFirst(
+        await testDb.db
+          .select()
+          .from(workInstructionSteps)
+          .where(eq(workInstructionSteps.id, step.id)),
+      )
+
+    expect((await request(base, 'PUT', order)).status).toBe(409)
+    expect(
+      (await request(base, 'PUT', order, old.checkoutGeneration!)).status,
+    ).toBe(409)
+    expect(
+      (
+        await request(
+          `${base}/${operation.id}`,
+          'DELETE',
+          undefined,
+          old.checkoutGeneration!,
+        )
+      ).status,
+    ).toBe(409)
+    expect(await persistedOperations(wi.id)).toEqual([operation, remaining])
+    expect((await stepRow()).operationId).toBe(remaining.id)
+
+    await failBeforeCommit(() =>
+      request(base, 'PUT', order, current.checkoutGeneration!),
+    )
+    expect(await persistedOperations(wi.id)).toEqual([operation, remaining])
+
+    expect(
+      (await request(base, 'PUT', order, current.checkoutGeneration!)).status,
+    ).toBe(200)
+    expect((await persistedOperations(wi.id)).map((op) => op.id)).toEqual([
+      remaining.id,
+      operation.id,
+    ])
+    const reordered = await persistedOperations(wi.id)
+    await failBeforeCommit(() =>
+      request(
+        `${base}/${remaining.id}`,
+        'DELETE',
+        undefined,
+        current.checkoutGeneration!,
+      ),
+    )
+    expect(await persistedOperations(wi.id)).toEqual(reordered)
+    expect((await stepRow()).operationId).toBe(remaining.id)
+    expect(
+      (
+        await request(
+          `${base}/${remaining.id}`,
+          'DELETE',
+          undefined,
+          current.checkoutGeneration!,
+        )
+      ).status,
+    ).toBe(200)
+    expect(await persistedOperations(wi.id)).toEqual([
+      { id: operation.id, orderIndex: 0 },
+    ])
+    expect((await stepRow()).operationId).toBeNull()
+  })
+
+  it('rejects foreign step operations and rolls back step reorder and delete', async () => {
+    const wi = await createWorkInstruction('WI steps', ['Assemble'])
+    const foreign = await createWorkInstruction('Other WI', ['Pack'])
+    const foreignOperation = takeFirst(await persistedOperations(foreign.id))
+    const [first, second] = await testDb.db
+      .insert(workInstructionSteps)
+      .values([
+        { workInstructionId: wi.id, orderIndex: 0, title: 'First' },
+        { workInstructionId: wi.id, orderIndex: 1, title: 'Second' },
+      ])
+      .returning()
+    if (!first || !second) throw new Error('Test steps missing')
+    const item = await ItemService.findById(wi.id)
+    const branch = await BranchService.getMainBranch(designId)
+    if (!item || !branch)
+      throw new Error('Work instruction or main branch missing')
+    const { checkoutGeneration } = await CheckoutService.checkout(
+      { itemMasterId: item.masterId, branchId: branch.id },
+      admin.id,
+    )
+    const generation = checkoutGeneration!
+    const base = `/api/v1/work-instructions/${wi.id}/steps`
+    const readSteps = () =>
+      testDb.db
+        .select()
+        .from(workInstructionSteps)
+        .where(eq(workInstructionSteps.workInstructionId, wi.id))
+        .orderBy(asc(workInstructionSteps.orderIndex))
+    const original = await readSteps()
+    const reorder = () =>
+      request(
+        base,
+        'PUT',
+        {
+          steps: [
+            { id: first.id, orderIndex: 1 },
+            { id: second.id, orderIndex: 0 },
+          ],
+        },
+        generation,
+      )
+    const remove = () =>
+      request(`${base}/${first.id}`, 'DELETE', undefined, generation)
+
+    expect(
+      (
+        await request(
+          base,
+          'POST',
+          {
+            orderIndex: 0,
+            operationId: foreignOperation.id,
+          },
+          generation,
+        )
+      ).status,
+    ).toBe(404)
+    expect(
+      (
+        await request(
+          `${base}/${first.id}`,
+          'PUT',
+          {
+            operationId: foreignOperation.id,
+          },
+          generation,
+        )
+      ).status,
+    ).toBe(404)
+    expect(await readSteps()).toEqual(original)
+
+    await failBeforeCommit(reorder)
+    expect(await readSteps()).toEqual(original)
+    await failBeforeCommit(remove)
+    expect(await readSteps()).toEqual(original)
+
+    expect((await remove()).status).toBe(200)
+    expect(await readSteps()).toMatchObject([{ id: second.id, orderIndex: 0 }])
   })
 })

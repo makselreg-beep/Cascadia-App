@@ -30,6 +30,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest'
 import { Hono } from 'hono'
 import { and, eq } from 'drizzle-orm'
@@ -40,6 +41,8 @@ import { TestDatabase } from '@/__tests__/helpers/db'
 import { insertTestUserWithRole } from '@/__tests__/fixtures/users'
 import { ItemService } from '@/items/services/ItemService'
 import { DesignService } from '@/services/DesignService'
+import { BranchService } from '@/services/BranchService'
+import { CheckoutService } from '@/services/CheckoutService'
 import { SessionManager } from '@/auth/session'
 import { permissionService } from '@/auth/permission-service'
 import { items, programMembers, programs } from '@/db/schema'
@@ -134,10 +137,20 @@ describe('work instruction output part', () => {
     )
   }
 
-  function request(path: string, method: string, body?: unknown) {
+  function request(
+    path: string,
+    method: string,
+    body?: unknown,
+    generation?: string,
+  ) {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+    })
+    if (generation) headers.set('checkout-generation', generation)
     return app.request(path, {
       method,
-      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
@@ -260,6 +273,78 @@ describe('work instruction output part', () => {
     expect(res.status).toBe(400)
     expect(await outputAttachments(wi.id)).toHaveLength(1)
     expect((await ItemService.findById(wi.id))?.designId).toBe(designId)
+  })
+
+  it('fences output changes, preserves a single attachment on retry and rolls back a failed move', async () => {
+    const original = await createPart('Original')
+    const replacement = await createPart('Replacement', otherDesignId)
+    const wi = await createdWorkInstruction(original.id)
+    const item = await ItemService.findById(wi.id)
+    const branch = await BranchService.getMainBranch(designId)
+    if (!item || !branch)
+      throw new Error('Work instruction or main branch missing')
+    const scope = { itemMasterId: item.masterId, branchId: branch.id }
+    const first = await CheckoutService.checkout(scope, admin.id)
+    await CheckoutService.checkin(
+      item.masterId,
+      branch.id,
+      admin.id,
+      first.checkoutGeneration!,
+    )
+    const current = await CheckoutService.checkout(scope, admin.id)
+    const path = `/api/v1/work-instructions/${wi.id}/parts`
+    const attach = { partId: replacement.id }
+    const promote = () =>
+      request(
+        path,
+        'PATCH',
+        { ...attach, isOutput: true },
+        current.checkoutGeneration!,
+      )
+    expect((await request(path, 'POST', attach)).status).toBe(409)
+    expect(
+      (await request(path, 'POST', attach, first.checkoutGeneration!)).status,
+    ).toBe(409)
+    expect(
+      (await request(path, 'POST', attach, current.checkoutGeneration!)).status,
+    ).toBe(201)
+    expect(
+      (await request(path, 'POST', attach, current.checkoutGeneration!)).status,
+    ).toBe(400)
+
+    const database = testDb.db
+    const transaction = database.transaction.bind(database)
+    const fault = vi
+      .spyOn(database, 'transaction')
+      .mockImplementationOnce((write) =>
+        transaction(async (tx) => {
+          await write(tx)
+          throw new Error('Injected attachment transaction failure')
+        }),
+      )
+    try {
+      expect((await promote()).status).toBe(500)
+      expect(fault).toHaveBeenCalledTimes(1)
+    } finally {
+      fault.mockRestore()
+    }
+    expect((await ItemService.findById(wi.id))?.designId).toBe(designId)
+    expect(await outputAttachments(wi.id)).toMatchObject([
+      { partId: original.id },
+    ])
+
+    expect((await promote()).status).toBe(200)
+    expect((await ItemService.findById(wi.id))?.designId).toBe(otherDesignId)
+    expect(await outputAttachments(wi.id)).toMatchObject([
+      { partId: replacement.id },
+    ])
+    const rows = await testDb.db
+      .select()
+      .from(workInstructionPartAttachments)
+      .where(eq(workInstructionPartAttachments.workInstructionId, wi.id))
+    expect(rows.filter(({ partId }) => partId === replacement.id)).toHaveLength(
+      1,
+    )
   })
 
   it('stays editable once the design is protected, unlike an ECO-controlled type', async () => {

@@ -32,6 +32,7 @@ interface OperationEditorProps {
   operations: Array<WorkInstructionOperation>
   steps: Array<WorkInstructionStep>
   workInstructionId: string
+  checkoutGeneration?: string
   onAddStep: (step: Partial<WorkInstructionStep>) => Promise<void>
   onUpdateStep: (
     stepId: string,
@@ -52,6 +53,7 @@ export function OperationEditor({
   operations,
   steps,
   workInstructionId,
+  checkoutGeneration,
   onAddStep,
   onUpdateStep,
   onDeleteStep,
@@ -62,6 +64,9 @@ export function OperationEditor({
   uploadBranchId,
 }: OperationEditorProps) {
   const invalidate = useInvalidateResources()
+  const checkoutHeaders = checkoutGeneration
+    ? { 'checkout-generation': checkoutGeneration }
+    : undefined
 
   // Disclosure state, not content: which operations are open and which one is
   // being renamed inline. Both key off operation ids, so they survive the
@@ -89,6 +94,7 @@ export function OperationEditor({
         data: { operation: WorkInstructionOperation }
       }>(`/api/v1/work-instructions/${workInstructionId}/operations`, {
         method: 'POST',
+        headers: checkoutHeaders,
         body: JSON.stringify({ title: 'New Operation' }),
       })
       await invalidate('work-instructions')
@@ -111,6 +117,7 @@ export function OperationEditor({
         `/api/v1/work-instructions/${workInstructionId}/operations/${opId}`,
         {
           method: 'PUT',
+          headers: checkoutHeaders,
           body: JSON.stringify(data),
         },
       )
@@ -124,7 +131,7 @@ export function OperationEditor({
     try {
       await apiFetch(
         `/api/v1/work-instructions/${workInstructionId}/operations/${opId}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: checkoutHeaders },
       )
       // Steps with this operationId become unassigned (null via DB cascade),
       // so the refetch has to cover the step list too — invalidating
@@ -159,6 +166,7 @@ export function OperationEditor({
         `/api/v1/work-instructions/${workInstructionId}/operations`,
         {
           method: 'PUT',
+          headers: checkoutHeaders,
           body: JSON.stringify({ operations: reordered }),
         },
       )

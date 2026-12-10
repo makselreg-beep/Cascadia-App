@@ -11,15 +11,69 @@
  * release without importing the checkout service, which imports most of them.
  */
 
-import { and, eq, inArray, isNotNull } from 'drizzle-orm'
-import { branchItems } from '../db/schema'
+import { and, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
+import { branchItems, checkoutReleaseReceipts } from '../db/schema'
 import {
   ITEM_CHECKED_IN,
   ITEM_CHECKED_OUT,
   ITEM_CHECKOUT_CANCELLED,
   publishDomainEvent,
 } from '../events'
+import { ConflictError } from '../errors'
 import type { TransactionClient } from '../db'
+import type { AnyPgColumn } from 'drizzle-orm/pg-core'
+
+export const nextCheckoutGeneration = sql<string>`nextval('checkout_generation_sequence')`
+
+export function checkoutFence(column: AnyPgColumn, generation?: string | null) {
+  return generation == null ? isNull(column) : eq(column, generation)
+}
+
+export function assertCheckoutGeneration(
+  actual: string | null,
+  expected?: string | null,
+) {
+  if (actual !== (expected ?? null)) {
+    throw new ConflictError(
+      'Checkout generation changed or is missing. Reopen the checkout to continue.',
+    )
+  }
+}
+
+export async function releasedCheckout(
+  tx: TransactionClient,
+  resourceId: string,
+  ownerId: string,
+  operation: string,
+  generation?: string | null,
+) {
+  if (generation == null) return false
+  const [receipt] = await tx
+    .select()
+    .from(checkoutReleaseReceipts)
+    .where(
+      and(
+        eq(checkoutReleaseReceipts.generation, generation),
+        eq(checkoutReleaseReceipts.resourceId, resourceId),
+        eq(checkoutReleaseReceipts.ownerId, ownerId),
+        eq(checkoutReleaseReceipts.operation, operation),
+      ),
+    )
+  return receipt !== undefined
+}
+
+export async function recordCheckoutRelease(
+  tx: TransactionClient,
+  resourceId: string,
+  ownerId: string,
+  operation: string,
+  generation: string | null,
+) {
+  if (generation == null) return
+  await tx
+    .insert(checkoutReleaseReceipts)
+    .values({ generation, resourceId, ownerId, operation })
+}
 
 type BranchItemRow = typeof branchItems.$inferSelect
 
@@ -102,11 +156,18 @@ export async function releaseBranchLocks(
 
   await tx
     .update(branchItems)
-    .set({ checkedOutBy: null, checkedOutAt: null })
+    .set({ checkedOutBy: null, checkedOutAt: null, checkoutGeneration: null })
     .where(
-      inArray(
-        branchItems.id,
-        held.map((row) => row.id),
+      or(
+        ...held.map((row) =>
+          and(
+            eq(branchItems.id, row.id),
+            checkoutFence(
+              branchItems.checkoutGeneration,
+              row.checkoutGeneration,
+            ),
+          ),
+        ),
       ),
     )
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { tagged } from '../adapter'
@@ -76,7 +77,7 @@ app.put(
           },
         },
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         const { id } = params
         await requireItemAccess(user.id, id)
         // The schema permits `null` where the column is nullable, which the
@@ -86,6 +87,11 @@ app.put(
           id,
           body as Partial<Part>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { part }
       },

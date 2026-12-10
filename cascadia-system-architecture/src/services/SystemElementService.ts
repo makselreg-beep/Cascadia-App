@@ -126,6 +126,10 @@ const ITEM_SUMMARY = {
   state: items.state,
 }
 
+interface PortWriteOptions extends LinkWriteOptions {
+  checkoutGeneration?: string
+}
+
 /** What a caller says about a port; the id is the server's. */
 export interface PortInput {
   name: string
@@ -339,6 +343,7 @@ export class SystemElementService {
     element: PersistedItem,
     ports: Array<SystemPort>,
     userId: string,
+    checkoutGeneration?: string,
   ): Promise<void> {
     const parsed = systemPortsSchema.safeParse(ports)
     if (!parsed.success) {
@@ -354,6 +359,7 @@ export class SystemElementService {
       element.id,
       { ports: parsed.data },
       userId,
+      { checkoutGeneration },
     )
   }
 
@@ -362,7 +368,7 @@ export class SystemElementService {
     elementId: string,
     input: PortInput,
     userId: string,
-    options?: LinkWriteOptions,
+    options?: PortWriteOptions,
   ): Promise<SystemPort> {
     const element = await this.elementForWrite(elementId, 'addPort', options)
     const port: SystemPort = {
@@ -371,7 +377,12 @@ export class SystemElementService {
       direction: input.direction,
       ...(input.description && { description: input.description }),
     }
-    await this.writePorts(element, [...element.ports, port], userId)
+    await this.writePorts(
+      element,
+      [...element.ports, port],
+      userId,
+      options?.checkoutGeneration,
+    )
     return port
   }
 
@@ -381,7 +392,7 @@ export class SystemElementService {
     portId: string,
     patch: Partial<PortInput>,
     userId: string,
-    options?: LinkWriteOptions,
+    options?: PortWriteOptions,
   ): Promise<SystemPort> {
     const element = await this.elementForWrite(elementId, 'updatePort', options)
     const existing = element.ports.find((port) => port.id === portId)
@@ -401,6 +412,7 @@ export class SystemElementService {
       element,
       element.ports.map((port) => (port.id === portId ? updated : port)),
       userId,
+      options?.checkoutGeneration,
     )
     return updated
   }
@@ -414,7 +426,7 @@ export class SystemElementService {
     elementId: string,
     portId: string,
     userId: string,
-    options?: LinkWriteOptions,
+    options?: PortWriteOptions,
   ): Promise<void> {
     const element = await this.elementForWrite(elementId, 'removePort', options)
     if (!element.ports.some((port) => port.id === portId)) {
@@ -424,6 +436,7 @@ export class SystemElementService {
       element,
       element.ports.filter((port) => port.id !== portId),
       userId,
+      options?.checkoutGeneration,
     )
   }
 

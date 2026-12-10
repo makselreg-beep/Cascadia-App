@@ -1554,12 +1554,13 @@ describe('ChangeOrderMergeService', () => {
         changeType: null,
       })
 
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId!, branchId: branch.id },
         user.id,
       )
       await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Edited on the ECO branch' },
@@ -2752,12 +2753,13 @@ describe('ChangeOrderMergeService', () => {
         branchId: branch.id,
         mergeStatus: 'pending',
       })
-      await CheckoutService.checkout(
+      const checkout = await CheckoutService.checkout(
         { itemMasterId: part.masterId, branchId: branch.id },
         user.id,
       )
       await CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Edited after import' },

@@ -2,16 +2,24 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { Hono } from 'hono'
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import {
   makeCodeSchema,
   optionConditionSchema,
 } from '@cascadia/commons/types/variants'
 import { relationshipMetadataSchema } from '@cascadia/commons/items/relationships/metadata'
 import { tagged } from '../../adapter'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+  recordCheckoutRelease,
+  releasedCheckout,
+} from '@/services/checkout-locks'
 import { requirePermission } from '@/auth/server'
-import { NotFoundError, PermissionDeniedError } from '@/errors'
+import { ConflictError, NotFoundError, PermissionDeniedError } from '@/errors'
 import { moduleHiddenItemIds } from '@/modules/visibility'
 import { ItemService } from '@/items/services/ItemService'
 import { getResourceType } from '@/items/item-type-resources'
@@ -62,6 +70,7 @@ const app = new Hono()
 const lockBodySchema = z
   .object({
     force: z.boolean().optional(),
+    generation: checkoutGenerationSchema.optional(),
   })
   .optional()
 
@@ -560,17 +569,18 @@ app.post(
               message: 'Item already locked by you',
               lockedBy: userId,
               lockedAt: item.lockedAt,
+              generation: item.lockGeneration,
             }
           }
 
           // If locked by another user and not forcing, return conflict
           if (!force) {
-            const { ConflictError } = await import('@/errors')
             throw new ConflictError('Item is already locked by another user')
           }
 
           // Stealing another user's lock is an admin override
           await requirePermission(request, 'system', 'manage')
+          assertCheckoutGeneration(item.lockGeneration, body.generation)
         }
 
         // Lock the item
@@ -579,18 +589,32 @@ app.post(
           .set({
             lockedBy: userId,
             lockedAt: new Date(),
+            lockGeneration: nextCheckoutGeneration,
             modifiedBy: userId,
             modifiedAt: new Date(),
           })
-          .where(eq(items.id, id))
+          .where(
+            and(
+              eq(items.id, id),
+              checkoutFence(items.lockGeneration, item.lockGeneration),
+              item.lockedBy === null
+                ? isNull(items.lockedBy)
+                : eq(items.lockedBy, item.lockedBy),
+            ),
+          )
           .returning()
         const updated = updateResult.at(0)
+        if (!updated)
+          throw new ConflictError(
+            'Item lock generation changed before acquisition',
+          )
 
         return {
           success: true,
           message: 'Item locked successfully',
-          lockedBy: updated?.lockedBy,
-          lockedAt: updated?.lockedAt,
+          lockedBy: updated.lockedBy,
+          generation: updated.lockGeneration,
+          lockedAt: updated.lockedAt,
         }
       },
     ),
@@ -943,6 +967,13 @@ app.post(
         const userId = user.id
 
         const force = body?.force === true
+        if (
+          await db.transaction((tx) =>
+            releasedCheckout(tx, id, userId, 'item-unlock', body?.generation),
+          )
+        ) {
+          return { success: true, message: 'Item unlocked successfully' }
+        }
 
         // Get current item
         const result = await db
@@ -957,7 +988,8 @@ app.post(
         }
 
         // Check if item is locked
-        if (!item.lockedBy) {
+        const lockedBy = item.lockedBy
+        if (!lockedBy) {
           return {
             success: true,
             message: 'Item is not locked',
@@ -965,7 +997,7 @@ app.post(
         }
 
         // Check if locked by current user or force unlock
-        if (item.lockedBy !== userId) {
+        if (lockedBy !== userId) {
           if (!force) {
             throw new PermissionDeniedError('item', 'unlock')
           }
@@ -984,16 +1016,48 @@ app.post(
         }
 
         // Unlock the item
-        await db
-          .update(items)
-          .set({
-            lockedBy: null,
-            lockedAt: null,
-            modifiedBy: userId,
-            modifiedAt: new Date(),
-          })
-          .where(eq(items.id, id))
+        await db.transaction(async (tx) => {
+          const [released] = await tx
+            .update(items)
+            .set({
+              lockedBy: null,
+              lockedAt: null,
+              lockGeneration: null,
+              modifiedBy: userId,
+              modifiedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(items.id, id),
+                eq(items.lockedBy, lockedBy),
+                checkoutFence(items.lockGeneration, body?.generation),
+              ),
+            )
+            .returning({ id: items.id })
 
+          if (!released) {
+            if (
+              await releasedCheckout(
+                tx,
+                id,
+                userId,
+                'item-unlock',
+                body?.generation,
+              )
+            )
+              return
+            throw new ConflictError(
+              'Item lock generation changed or is missing',
+            )
+          }
+          await recordCheckoutRelease(
+            tx,
+            id,
+            userId,
+            'item-unlock',
+            body?.generation ?? null,
+          )
+        })
         return {
           success: true,
           message: 'Item unlocked successfully',

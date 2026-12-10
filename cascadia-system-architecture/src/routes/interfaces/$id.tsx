@@ -46,10 +46,17 @@ function InterfaceDetailPage() {
 
   if (!iface) return null
 
-  const handleSave = async (updated: InterfaceItem) => {
+  const handleSave = async (
+    updated: InterfaceItem,
+    _branchId?: string,
+    checkoutGeneration?: string,
+  ) => {
     if (!iface.id) return
     await apiFetch(`/api/v1/interfaces/${iface.id}`, {
       method: 'PUT',
+      headers: checkoutGeneration
+        ? { 'checkout-generation': checkoutGeneration }
+        : undefined,
       body: JSON.stringify(updated),
     })
     showSuccess(

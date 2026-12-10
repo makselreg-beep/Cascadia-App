@@ -59,6 +59,7 @@ interface PartAttachment {
 
 interface PartAttachmentPanelProps {
   workInstructionId: string
+  checkoutGeneration?: string
   /**
    * Hide attach/detach/toggle affordances. Attachments are content edits of
    * the work instruction, so they follow the click-Edit (checkout) policy —
@@ -72,6 +73,7 @@ interface PartAttachmentPanelProps {
 
 export function PartAttachmentPanel({
   workInstructionId,
+  checkoutGeneration,
   readOnly = false,
   onError,
   onSuccess,
@@ -79,6 +81,12 @@ export function PartAttachmentPanel({
   const [searchQuery, setSearchQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
   const [attaching, setAttaching] = useState<string | null>(null)
+  // The parent remounts the editor on a new checkout. Keep this instance
+  // bound to its original generation across refetches and callback updates.
+  const [generation] = useState(checkoutGeneration)
+  const checkoutHeaders = generation
+    ? { 'checkout-generation': generation }
+    : undefined
   const invalidate = useInvalidateResources()
 
   const { data: attachmentRows = [], isPending: loading } = useQuery(
@@ -106,10 +114,12 @@ export function PartAttachmentPanel({
   const searchResults = searchHits.filter((hit) => !attachedIds.has(hit.id))
 
   const handleAttach = async (part: PartSearchResult) => {
+    if (readOnly) return
     setAttaching(part.id)
     try {
       await apiFetch(`/api/v1/work-instructions/${workInstructionId}/parts`, {
         method: 'POST',
+        headers: checkoutHeaders,
         body: JSON.stringify({ partId: part.id }),
       })
       await invalidate('work-instructions')
@@ -126,9 +136,11 @@ export function PartAttachmentPanel({
   }
 
   const handleToggleInherit = async (attachment: PartAttachment) => {
+    if (readOnly) return
     try {
       await apiFetch(`/api/v1/work-instructions/${workInstructionId}/parts`, {
         method: 'PATCH',
+        headers: checkoutHeaders,
         body: JSON.stringify({
           partId: attachment.partId,
           inheritToMBOM: !attachment.inheritToMBOM,
@@ -149,9 +161,11 @@ export function PartAttachmentPanel({
    * patched locally — the old output attachment also changed.
    */
   const handleSetOutput = async (attachment: PartAttachment) => {
+    if (readOnly) return
     try {
       await apiFetch(`/api/v1/work-instructions/${workInstructionId}/parts`, {
         method: 'PATCH',
+        headers: checkoutHeaders,
         body: JSON.stringify({ partId: attachment.partId, isOutput: true }),
       })
       await invalidate('work-instructions')
@@ -162,10 +176,11 @@ export function PartAttachmentPanel({
   }
 
   const handleDetach = async (attachment: PartAttachment) => {
+    if (readOnly) return
     try {
       await apiFetch(
         `/api/v1/work-instructions/${workInstructionId}/parts?partId=${attachment.partId}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: checkoutHeaders },
       )
       await invalidate('work-instructions')
       onSuccess?.(`Detached ${attachment.part.itemNumber}`)
@@ -202,7 +217,7 @@ export function PartAttachmentPanel({
       </CardHeader>
       <CardContent className="space-y-4">
         {/* Search Section */}
-        {showSearch && (
+        {showSearch && !readOnly && (
           <div className="space-y-3 p-4 bg-slate-50 dark:bg-slate-800/50 rounded-lg">
             <div className="flex items-center justify-between">
               <label className="text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -385,6 +400,7 @@ export function PartAttachmentPanel({
                         variant="ghost"
                         size="icon"
                         className="text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                        aria-label="Detach part"
                         onClick={() => handleDetach(attachment)}
                       >
                         <Trash2 className="h-4 w-4" />

@@ -26,7 +26,7 @@
  *
  * At a tag or a commit the diagram is read-only.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Background,
@@ -62,6 +62,12 @@ import {
   placePorts,
   portRowsOf,
 } from './layout'
+import {
+  attachDiagramPort,
+  captureDiagramPortScope,
+  connectDiagramPorts,
+  writeDiagramPort,
+} from './port-writes'
 import type { Connection, Edge, EdgeMarker, OnNodeDrag } from '@xyflow/react'
 import type {
   ArchitectureInterface,
@@ -73,18 +79,19 @@ import type {
 import type {
   SystemElementKind,
   SystemPort,
-  SystemPortDirection,
 } from '@/items/types/system-element'
 import type { ConnectEnd } from './BlockDiagramDialogs'
 import type { BlockNodeType } from './BlockNode'
 import type { HubNodeType } from './HubNode'
 import type { PortRows } from './layout'
+import type { DiagramPortScope } from './port-writes'
+import type { ItemEditContext } from '@/hooks/useEditLock'
 import { SYSTEM_ELEMENT_KINDS } from '@/items/types/system-element'
 import { INTERFACE_KINDS, INTERFACE_KIND_LABELS } from '@/items/types/interface'
 import { apiFetch } from '@/api/client'
 import { Button } from '@/components/ui'
 import { useErrorHandler } from '@/hooks/useErrorHandler'
-import { qk, useResourceMutation } from '@/query'
+import { itemEditContextQuery, qk, useResourceMutation } from '@/query'
 import { useTheme } from '@/theme'
 
 interface ArchitectureBlockDiagramProps {
@@ -104,13 +111,16 @@ interface DraggedEnd {
   portId?: string
 }
 
-// Dialogs hold ids, not objects, so what they show follows a refetch.
-type DialogState =
+type PortDialogRequest =
   | { type: 'connect'; ends: [DraggedEnd, DraggedEnd] }
-  | { type: 'interface'; interfaceItemId: string }
   | { type: 'attach'; interfaceItemId: string; elementItemId: string }
   | { type: 'port'; elementItemId: string; portId: string }
   | { type: 'addPort'; elementItemId: string }
+
+// The displayed entities follow refetches. The checkout scope belongs to the dialog.
+type DialogState =
+  | (PortDialogRequest & { scope: DiagramPortScope })
+  | { type: 'interface'; interfaceItemId: string }
   | { type: 'addBlock'; parentItemId: string | null }
 
 /** A write the diagram makes: what to run, and what to call a failure. */
@@ -170,6 +180,7 @@ export function ArchitectureBlockDiagram({
   const { handleError } = useErrorHandler()
   const queryClient = useQueryClient()
   const [dialog, setDialog] = useState<DialogState | null>(null)
+  const dialogRequest = useRef(0)
   // Two-ended interfaces the user asked to see as a bus node.
   const [shownAsBus, setShownAsBus] = useState<ReadonlySet<string>>(new Set())
 
@@ -268,10 +279,34 @@ export function ArchitectureBlockDiagram({
 
   // ---- Nodes and edges --------------------------------------------------
 
+  const openPortDialog = useCallback(
+    async (request: PortDialogRequest) => {
+      const requestId = ++dialogRequest.current
+      try {
+        const ends =
+          request.type === 'connect'
+            ? request.ends.filter((end) => !end.portId)
+            : [{ elementItemId: request.elementItemId }]
+        const scope = await captureDiagramPortScope(ends, branchId, (itemId) =>
+          queryClient.fetchQuery({
+            ...itemEditContextQuery<ItemEditContext>(itemId),
+            staleTime: 0,
+          }),
+        )
+        if (requestId === dialogRequest.current)
+          setDialog({ ...request, scope })
+      } catch (error) {
+        if (requestId === dialogRequest.current) {
+          handleError(error, { title: 'Could not open the port editor' })
+        }
+      }
+    },
+    [branchId, queryClient, handleError],
+  )
   const openPort = useCallback(
     (elementItemId: string, portId: string) =>
-      setDialog({ type: 'port', elementItemId, portId }),
-    [],
+      void openPortDialog({ type: 'port', elementItemId, portId }),
+    [openPortDialog],
   )
   const builtNodes = useMemo<Array<DiagramNode>>(
     () => [
@@ -424,7 +459,10 @@ export function ArchitectureBlockDiagram({
     resetLayout.mutate()
   }
 
-  const closeDialog = () => setDialog(null)
+  const closeDialog = () => {
+    ++dialogRequest.current
+    setDialog(null)
+  }
   const write = useResourceMutation({
     mutationFn: (request: DiagramWrite) => request.run(),
     invalidates: ['system-elements', 'interfaces'],
@@ -436,25 +474,15 @@ export function ArchitectureBlockDiagram({
     apiFetch(path, { method: 'POST', body: json(body) })
   const architecturePath = `/api/v1/designs/${designId}/architecture`
 
-  /** What the server is told about one end: its port, or the one to create. */
-  const endInput = (
-    end: DraggedEnd,
-    newPort: { name: string; direction: SystemPortDirection } | null,
-  ) =>
-    end.portId
-      ? { elementId: end.elementItemId, portId: end.portId }
-      : { elementId: end.elementItemId, newPort }
-
   const attach = (
     interfaceItemId: string,
-    end: DraggedEnd,
-    newPort: { name: string; direction: SystemPortDirection } | null,
+    end: { elementId: string; portId: string },
   ) =>
     write.mutate({
       title: 'Could not attach the interface',
       run: () =>
         post(`${architecturePath}/interfaces/${interfaceItemId}/ends`, {
-          end: endInput(end, newPort),
+          end,
           ...branch,
         }),
     })
@@ -478,16 +506,17 @@ export function ArchitectureBlockDiagram({
 
     if ('end' in from && 'end' in to) {
       if (from.end.elementItemId === to.end.elementItemId) return
-      setDialog({ type: 'connect', ends: [from.end, to.end] })
+      void openPortDialog({ type: 'connect', ends: [from.end, to.end] })
       return
     }
     // A port dragged to a bus node (or the other way): one more end.
     const hub = 'hub' in from ? from.hub : 'hub' in to ? to.hub : null
     const end = 'end' in from ? from.end : 'end' in to ? to.end : null
     if (!hub || !end) return
-    if (end.portId) attach(hub, end, null)
+    if (end.portId)
+      attach(hub, { elementId: end.elementItemId, portId: end.portId })
     else {
-      setDialog({
+      void openPortDialog({
         type: 'attach',
         interfaceItemId: hub,
         elementItemId: end.elementItemId,
@@ -497,6 +526,7 @@ export function ArchitectureBlockDiagram({
 
   const openInterface = (interfaceItemId: string | undefined) => {
     if (interfaceItemId && interfaceById.has(interfaceItemId)) {
+      ++dialogRequest.current
       setDialog({ type: 'interface', interfaceItemId })
     }
   }
@@ -506,6 +536,8 @@ export function ArchitectureBlockDiagram({
   const busy = write.isPending
   const renderDialog = () => {
     if (!dialog) return null
+    if ('scope' in dialog && (readOnly || dialog.scope.branchId !== branchId))
+      return null
     switch (dialog.type) {
       case 'connect': {
         const ends = dialog.ends.map((end, index): ConnectEnd => {
@@ -527,14 +559,12 @@ export function ArchitectureBlockDiagram({
               write.mutate({
                 title: 'Could not connect',
                 run: () =>
-                  post(`${architecturePath}/interfaces`, {
-                    name: values.name,
-                    kind: values.kind,
-                    ends: dialog.ends.map((end, index) =>
-                      endInput(end, values.newPorts[index] ?? null),
-                    ),
-                    ...branch,
-                  }),
+                  connectDiagramPorts(
+                    dialog.scope,
+                    `${architecturePath}/interfaces`,
+                    dialog.ends,
+                    values,
+                  ),
               })
             }
           />
@@ -610,11 +640,16 @@ export function ArchitectureBlockDiagram({
             busy={busy}
             onClose={closeDialog}
             onSubmit={(values) =>
-              attach(
-                dialog.interfaceItemId,
-                { elementItemId: dialog.elementItemId },
-                values,
-              )
+              write.mutate({
+                title: 'Could not attach the interface',
+                run: () =>
+                  attachDiagramPort(
+                    dialog.scope,
+                    `${architecturePath}/interfaces/${dialog.interfaceItemId}/ends`,
+                    dialog,
+                    values,
+                  ),
+              })
             }
           />
         )
@@ -631,10 +666,10 @@ export function ArchitectureBlockDiagram({
               write.mutate({
                 title: 'Could not add the port',
                 run: () =>
-                  post(
-                    `/api/v1/system-elements/${dialog.elementItemId}/ports`,
-                    { ...values, ...branch },
-                  ),
+                  writeDiagramPort(dialog.scope, dialog.elementItemId, {
+                    method: 'POST',
+                    values,
+                  }),
               })
             }
           />
@@ -642,7 +677,6 @@ export function ArchitectureBlockDiagram({
       case 'port': {
         const port = portOf(dialog)
         if (!port) return null
-        const path = `/api/v1/system-elements/${dialog.elementItemId}/ports/${port.id}`
         return (
           <PortDialog
             title={`Port ${port.name}`}
@@ -655,9 +689,10 @@ export function ArchitectureBlockDiagram({
               write.mutate({
                 title: 'Could not update the port',
                 run: () =>
-                  apiFetch(path, {
+                  writeDiagramPort(dialog.scope, dialog.elementItemId, {
                     method: 'PUT',
-                    body: json({ ...values, ...branch }),
+                    portId: port.id,
+                    values,
                   }),
               })
             }
@@ -665,8 +700,9 @@ export function ArchitectureBlockDiagram({
               write.mutate({
                 title: 'Could not delete the port',
                 run: () =>
-                  apiFetch(branchId ? `${path}?branchId=${branchId}` : path, {
+                  writeDiagramPort(dialog.scope, dialog.elementItemId, {
                     method: 'DELETE',
+                    portId: port.id,
                   }),
               })
             }
@@ -770,12 +806,13 @@ export function ArchitectureBlockDiagram({
             <Panel position="top-left" className="flex flex-wrap gap-2">
               <Button
                 size="sm"
-                onClick={() =>
+                onClick={() => {
+                  ++dialogRequest.current
                   setDialog({
                     type: 'addBlock',
                     parentItemId: selectedElement?.itemId ?? null,
                   })
-                }
+                }}
                 title={
                   selectedElement
                     ? `Add a block inside ${selectedElement.itemNumber}`
@@ -792,7 +829,7 @@ export function ArchitectureBlockDiagram({
                   size="sm"
                   variant="outline"
                   onClick={() =>
-                    setDialog({
+                    void openPortDialog({
                       type: 'addPort',
                       elementItemId: selectedElement.itemId,
                     })

@@ -3,6 +3,7 @@
 
 import {
   and,
+  asc,
   desc,
   eq,
   inArray,
@@ -23,6 +24,7 @@ import {
   optionApplicabilitySchema,
 } from '@cascadia/commons/types/variants'
 import { db } from '../../db'
+import { commitAncestorSetCte } from '../../db/commit-ancestry'
 import {
   assertCheckoutGeneration,
   checkoutFence,
@@ -39,12 +41,16 @@ import {
 } from '../../events'
 import {
   branches,
+  commits,
   designs,
+  itemFieldChanges,
+  itemVersions,
   items,
   parts,
   users,
   vaultFileHistory,
   vaultFiles,
+  vaultFileTransferPlacements,
 } from '../../db/schema'
 import { StorageFactory } from '../storage'
 import {
@@ -64,6 +70,7 @@ import {
 } from '../utils'
 import { CommitService } from '../../services/CommitService'
 import { BranchService } from '../../services/BranchService'
+import { VersionResolver } from '../../services/VersionResolver'
 import { ItemService } from '../../items/services/ItemService'
 import type {
   CategorySource,
@@ -538,14 +545,20 @@ export class FileService {
         isPrimaryModel = existingCadFiles.length === 0
       }
 
-      // A newly designated thumbnail replaces any previous one for this item
-      if (isItemThumbnail) {
-        await this.clearItemThumbnailFlag(itemId)
-      }
-
       // Insert file record
       fileRecord = await db.transaction(async (tx) => {
         await options.guard?.(tx)
+        const [owner] = await tx
+          .select({ designId: items.designId })
+          .from(items)
+          .where(eq(items.id, itemId))
+          .for('share')
+        if (!owner || owner.designId !== item.designId) {
+          throw new ConflictError(
+            'The item Design changed during upload. Refresh and retry.',
+          )
+        }
+        if (isItemThumbnail) await this.clearItemThumbnailFlag(itemId, tx)
         return recordFileEvent(
           tx,
           FILE_UPLOADED,
@@ -623,35 +636,55 @@ export class FileService {
           }
         }
 
-        if (targetBranchId) {
-          await CommitService.create(
-            {
-              branchId: targetBranchId,
-              message: `File attached to ${item.itemNumber || 'item'}: ${metadata.originalFileName}`,
-              itemChanges: [
-                {
-                  itemId,
-                  changeType: 'modified',
-                  fieldChanges: [
-                    {
-                      fieldName: 'file_attached',
-                      fieldPath: 'files',
-                      oldValue: null,
-                      newValue: {
-                        fileId,
-                        fileName: metadata.originalFileName,
-                        fileSize: file.length,
-                        mimeType: metadata.mimeType,
-                        applicability: normalizedApplicability,
+        const historyBranchId = targetBranchId
+        if (historyBranchId) {
+          await db.transaction(async (tx) => {
+            const branch = await BranchService.getByIdForUpdate(
+              historyBranchId,
+              tx,
+            )
+            const [owner] = await tx
+              .select({ designId: items.designId })
+              .from(items)
+              .where(eq(items.id, itemId))
+              .for('share')
+            if (
+              !branch ||
+              !owner ||
+              owner.designId !== item.designId ||
+              branch.designId !== owner.designId
+            )
+              return
+            await CommitService.create(
+              {
+                branchId: historyBranchId,
+                message: `File attached to ${item.itemNumber || 'item'}: ${metadata.originalFileName}`,
+                itemChanges: [
+                  {
+                    itemId,
+                    changeType: 'modified',
+                    fieldChanges: [
+                      {
+                        fieldName: 'file_attached',
+                        fieldPath: 'files',
+                        oldValue: null,
+                        newValue: {
+                          fileId,
+                          fileName: metadata.originalFileName,
+                          fileSize: file.length,
+                          mimeType: metadata.mimeType,
+                          applicability: normalizedApplicability,
+                        },
+                        fieldCategory: 'attribute',
                       },
-                      fieldCategory: 'attribute',
-                    },
-                  ],
-                },
-              ],
-            },
-            uploadedBy,
-          )
+                    ],
+                  },
+                ],
+              },
+              uploadedBy,
+              tx,
+            )
+          })
         }
       } catch (error) {
         vaultLogger.warn(
@@ -1005,19 +1038,71 @@ export class FileService {
   static async listItemFilesAtContext(
     itemId: string,
     context: FileVisibilityContext & {
+      commitId?: string
       selections?: Record<string, string>
     },
     includeDeleted: boolean = false,
   ): Promise<Array<FileRecord>> {
+    const placed = await this.getFileReadPlacement(itemId, context)
+    if (!placed) return []
+    const { placement, visibility, commit } = placed
+    const scope = and(
+      eq(vaultFiles.itemId, itemId),
+      commit
+        ? sql`${vaultFiles.uploadedAt} <= (SELECT created_at FROM commits WHERE id = ${commit.id})`
+        : undefined,
+    )
+    if (placement) {
+      const sourceBranch = vaultFileTransferPlacements.sourceBranchId
+      const historical = await db
+        .select({ file: vaultFiles, branchId: sourceBranch })
+        .from(vaultFiles)
+        .innerJoin(
+          vaultFileTransferPlacements,
+          eq(vaultFileTransferPlacements.fileId, vaultFiles.id),
+        )
+        .where(
+          and(
+            scope,
+            ...listedFileConditions({}, includeDeleted),
+            eq(vaultFileTransferPlacements.sourceExitCommitId, placement.id),
+            or(
+              isNull(sourceBranch),
+              eq(sourceBranch, placement.branchId),
+              visibility.branchId
+                ? eq(sourceBranch, visibility.branchId)
+                : undefined,
+            ),
+          ),
+        )
+        .orderBy(
+          desc(vaultFiles.uploadedAt),
+          desc(vaultFiles.fileVersion),
+          asc(vaultFiles.id),
+        )
+      const latest = new Map<string, number>()
+      for (const { file } of historical) {
+        latest.set(
+          file.fileName,
+          Math.max(file.fileVersion, latest.get(file.fileName) ?? 0),
+        )
+      }
+      const records = historical.map(({ file, branchId }) => ({
+        ...file,
+        branchId,
+        isLatestVersion: file.fileVersion === latest.get(file.fileName),
+      })) as Array<FileRecord>
+      return records.filter(
+        (file) =>
+          !context.selections ||
+          applicabilityMatches(file.applicability, context.selections),
+      )
+    }
+
     const files = await db
       .select()
       .from(vaultFiles)
-      .where(
-        and(
-          eq(vaultFiles.itemId, itemId),
-          ...listedFileConditions(context, includeDeleted),
-        ),
-      )
+      .where(and(scope, ...listedFileConditions(visibility, includeDeleted)))
       .orderBy(desc(vaultFiles.uploadedAt))
 
     const records = files as Array<FileRecord>
@@ -1026,6 +1111,128 @@ export class FileService {
           applicabilityMatches(file.applicability, context.selections!),
         )
       : records
+  }
+
+  private static async getFileReadPlacement(
+    itemId: string,
+    context: FileVisibilityContext & { commitId?: string },
+  ) {
+    if (!context.commitId && !context.branchId && !context.mainBranchId) {
+      return { visibility: context }
+    }
+    const [item] = await db
+      .select({ masterId: items.masterId, designId: items.designId })
+      .from(items)
+      .where(eq(items.id, itemId))
+    if (!item) return null
+    const commit = context.commitId
+      ? await CommitService.getById(context.commitId)
+      : null
+    if (context.commitId && !commit) return null
+    if (
+      commit &&
+      (await VersionResolver.getItemAtCommit(item.masterId, commit.id))?.id !==
+        itemId
+    ) {
+      return null
+    }
+    const branchId =
+      commit?.branchId ?? context.branchId ?? context.mainBranchId
+    const branch = branchId ? await BranchService.getById(branchId) : null
+    if (!branch) return null
+    const designId = commit?.designId ?? branch.designId
+
+    if (commit || designId !== item.designId) {
+      const [placement] = await db
+        .select({
+          id: commits.id,
+          branchId: commits.branchId,
+          createdAt: commits.createdAt,
+        })
+        .from(itemVersions)
+        .innerJoin(items, eq(items.id, itemVersions.itemId))
+        .innerJoin(commits, eq(commits.id, itemVersions.commitId))
+        .innerJoin(
+          itemFieldChanges,
+          and(
+            eq(itemFieldChanges.itemVersionId, itemVersions.id),
+            eq(itemFieldChanges.fieldName, 'filePlacementSnapshot'),
+          ),
+        )
+        .where(
+          and(
+            eq(items.masterId, item.masterId),
+            eq(itemVersions.changeType, 'deleted'),
+            eq(commits.designId, designId),
+            commit
+              ? sql`${commits.createdAt} >= (SELECT created_at FROM commits WHERE id = ${commit.id})`
+              : sql`${commits.createdAt} >= (SELECT created_at FROM branches WHERE id = ${branch.id})`,
+            commit
+              ? sql`${commits.id} NOT IN (WITH RECURSIVE ${commitAncestorSetCte(commit.id)}
+                SELECT id FROM commit_ancestors)`
+              : undefined,
+          ),
+        )
+        .orderBy(
+          commit ? asc(commits.createdAt) : desc(commits.createdAt),
+          asc(commits.id),
+        )
+        .limit(1)
+      if (placement) return { placement, commit, visibility: { branchId } }
+      if (commit && designId !== item.designId) return null
+    }
+    const main =
+      designId === item.designId
+        ? await BranchService.getMainBranch(designId)
+        : null
+    return {
+      commit,
+      visibility: { branchId, mainBranchId: main?.id ?? context.mainBranchId },
+    }
+  }
+
+  /** Record every original File Version placement before changing its live branch. */
+  static async transferFilePlacements(
+    tx: TransactionClient,
+    files: ReadonlyArray<{ id: string; branchId: string | null }>,
+    context: {
+      sourceMainBranchId: string
+      destinationMainBranchId: string
+      sourceExitCommitId: string
+    },
+  ): Promise<void> {
+    const { sourceMainBranchId, destinationMainBranchId, sourceExitCommitId } =
+      context
+    const scoped = files.filter((file) => file.branchId !== null)
+    if (scoped.some((file) => file.branchId !== sourceMainBranchId)) {
+      throw new ConflictError(
+        'A File Version has an unsupported working-branch placement',
+      )
+    }
+    await tx.insert(vaultFileTransferPlacements).values(
+      files.map((file) => ({
+        fileId: file.id,
+        sourceBranchId: file.branchId,
+        sourceExitCommitId,
+      })),
+    )
+    if (scoped.length === 0) return
+    const moved = await tx
+      .update(vaultFiles)
+      .set({ branchId: destinationMainBranchId })
+      .where(
+        and(
+          eq(vaultFiles.branchId, sourceMainBranchId),
+          inArray(
+            vaultFiles.id,
+            scoped.map((file) => file.id),
+          ),
+        ),
+      )
+      .returning({ id: vaultFiles.id })
+    if (moved.length !== scoped.length) {
+      throw new ConflictError('A File Version changed branch during transfer')
+    }
   }
 
   /**

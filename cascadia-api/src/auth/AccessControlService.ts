@@ -13,6 +13,7 @@ import { ProgramService } from '../services/ProgramService'
 import { DesignService } from '../services/DesignService'
 import { permissionService } from './permission-service'
 import type { AccessScope } from '../db/filters'
+import type { TransactionClient } from '../db'
 
 export class AccessControlService {
   /**
@@ -27,8 +28,11 @@ export class AccessControlService {
    * keep working unchanged: its stored permissions include programs:manage,
    * so the permission check matches the same users the name check did.)
    */
-  static async hasCrossProgramAccess(userId: string): Promise<boolean> {
-    return permissionService.canUser(userId, 'manage', 'programs')
+  static async hasCrossProgramAccess(
+    userId: string,
+    tx?: TransactionClient,
+  ): Promise<boolean> {
+    return permissionService.canUser(userId, 'manage', 'programs', tx)
   }
 
   /**
@@ -54,13 +58,14 @@ export class AccessControlService {
   static async canAccessDesign(
     userId: string,
     designId: string,
+    tx?: TransactionClient,
   ): Promise<boolean> {
     // Cross-program authority bypasses all checks
-    if (await this.hasCrossProgramAccess(userId)) {
+    if (await this.hasCrossProgramAccess(userId, tx)) {
       return true
     }
 
-    const design = await DesignService.getById(designId)
+    const design = await DesignService.getById(designId, tx)
     if (!design) return false
 
     // Global libraries are accessible to all authenticated users
@@ -75,7 +80,7 @@ export class AccessControlService {
     }
 
     // Otherwise, check program membership
-    return this.canAccessProgram(userId, design.programId)
+    return ProgramService.canUserAccess(userId, design.programId, tx)
   }
 
   /**

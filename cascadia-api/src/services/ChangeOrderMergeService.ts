@@ -52,6 +52,7 @@ import { RevisionService } from './RevisionService'
 import { TraceImpactService } from './TraceImpactService'
 import { bomStructureOf } from './item-structure'
 import { releaseBranchLocks } from './checkout-locks'
+import { lockBomParents } from './bom-lock'
 import type { TraceImpact } from './TraceImpactService'
 import type { DesignReleasedPayload } from '../events'
 import type { TransactionClient } from '../db'
@@ -2422,6 +2423,16 @@ export class ChangeOrderMergeService {
             // 5b. Copy BOM relationships for all modified/added items
             // This is done after all items are processed so we can resolve child references
             // to their new released versions when both parent and child are revised
+            await lockBomParents(
+              tx,
+              changedItems.flatMap((bi) => {
+                if (!bi.currentItemId || bi.changeType === 'deleted') return []
+                const releasedId = bi.baseItemId
+                  ? itemIdMapping.get(bi.baseItemId)
+                  : masterIdToNewItemId.get(bi.itemMasterId)
+                return releasedId ? [bi.currentItemId, releasedId] : []
+              }),
+            )
             const nestedOnRelease = new Set<string>()
             for (const bi of changedItems) {
               if (!bi.currentItemId || bi.changeType === 'deleted') continue

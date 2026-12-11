@@ -48,6 +48,7 @@ interface CheckoutDialogProps {
   itemId: string
   itemNumber: string
   designId: string
+  checkoutAssembly?: (branchId: string) => Promise<void>
   /**
    * `currentItemId` is the row the branch now tracks for this item — the
    * revision working copy the checkout minted for a released item, or the
@@ -64,6 +65,7 @@ export function CheckoutDialog({
   itemId,
   itemNumber,
   designId,
+  checkoutAssembly,
   onCheckoutComplete,
 }: CheckoutDialogProps) {
   const { handleError, showSuccess } = useErrorHandler()
@@ -125,6 +127,12 @@ export function CheckoutDialog({
 
     setIsSubmitting(true)
     try {
+      if (checkoutAssembly) {
+        await checkoutAssembly(selectedBranchId)
+        onOpenChange(false)
+        return
+      }
+
       const result = await apiFetch<{
         data: {
           branchItem: {
@@ -161,7 +169,11 @@ export function CheckoutDialog({
         result.data.branchItem.currentItemId ?? undefined,
       )
     } catch (error) {
-      handleError(error, { title: 'Failed to check out item' })
+      handleError(error, {
+        title: checkoutAssembly
+          ? 'Failed to check out assembly'
+          : 'Failed to check out item',
+      })
     } finally {
       setIsSubmitting(false)
     }
@@ -185,6 +197,13 @@ export function CheckoutDialog({
     setSelectedBranchId(workspaceId)
     setIsSubmitting(true)
     try {
+      if (checkoutAssembly) {
+        await checkoutAssembly(workspaceId)
+        await invalidate('workspaces')
+        onOpenChange(false)
+        return
+      }
+
       const result = await apiFetch<{
         data: {
           branchItem: {
@@ -220,7 +239,11 @@ export function CheckoutDialog({
         result.data.branchItem.currentItemId ?? undefined,
       )
     } catch (error) {
-      handleError(error, { title: 'Failed to check out item' })
+      handleError(error, {
+        title: checkoutAssembly
+          ? 'Failed to check out assembly'
+          : 'Failed to check out item',
+      })
     } finally {
       setIsSubmitting(false)
     }
@@ -232,12 +255,13 @@ export function CheckoutDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <GitBranch className="h-5 w-5" />
-            Check Out Item
+            {checkoutAssembly ? 'Check Out Assembly' : 'Check Out Item'}
           </DialogTitle>
           <DialogDescription>
-            Check out <strong>{itemNumber}</strong> to an ECO or workspace
-            branch for editing. On an ECO branch, the item is added to that
-            change order automatically.
+            Check out <strong>{itemNumber}</strong>
+            {checkoutAssembly ? ' and its components' : ''} to an ECO or
+            workspace branch for editing. Checkout to an ECO branch adds the
+            items to that change order.
           </DialogDescription>
         </DialogHeader>
 
@@ -420,7 +444,7 @@ export function CheckoutDialog({
                               selectedBranchStatus.checkedOutBy?.email ||
                               'another user'}
                           </strong>
-                          . Proceeding will override the existing checkout.
+                          .
                         </p>
                       </div>
                     </div>

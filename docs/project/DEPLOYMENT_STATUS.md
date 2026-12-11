@@ -1,57 +1,24 @@
 # Local deployment status
 
-Last reconciled: 2026-12-09
+Last verified: 2026-12-11
 
-## Environment
+| Component   | Running configuration                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------- |
+| Web and API | [localhost:3100](http://localhost:3100), `cascadia-plm3-app-1`, image `cascadia-plm3-app:cross-design-bom-20261211` |
+| Jobs        | `cascadia-plm3-jobs-worker-1`, image `cascadia-plm3-jobs-worker:child-part-fix-20261211`                            |
+| PostgreSQL  | `cascadia-plm3-postgres-1`, PostgreSQL 18, database `cascadia`                                                      |
+| RabbitMQ    | `cascadia-plm3-rabbitmq-1`, RabbitMQ 3                                                                              |
+| Compose     | Project `cascadia-plm3`, [single-server deployment](../orchestration/deployments/single-server/)                    |
+| Source      | `feature/cad-checkin-sync`, working tree built over `6e8e39ada08cb816662281b168aad51d07671f7f`                      |
+| Build       | Windows PowerShell and Docker, `node:22-bookworm`, dependency volume `cascadia-plm3-node-modules`                   |
 
-| Component | Recorded value |
-|---|---|
-| Host OS / shell | Windows, PowerShell 5.1 |
-| Repository path | `C:\PLM\cascadia-plm3-source` |
-| Docker Engine | 29.10.1 |
-| Docker Compose | v5.8.1 |
-| Build container | `node:22-bookworm` |
-| Node modules volume | `cascadia-plm3-node-modules` |
-| Compose file | `docker-compose.yml` |
-| Single-server deployment directory | `docs/orchestration/deployments/single-server/` |
+All four services reported healthy. The root page, `/parts` and `/api/v1/health` returned HTTP 200. Drizzle reports 21 migrations through `0020_vault_file_transfer_placements`, and the placement table exists. The app exposes Move to Design in OpenAPI and serves the cross-Design picker bundle. This rollout replaced only app and preserved the other container IDs and persistent mounts.
 
-## Compose topology observed in repository
+## Repeat the local deployment
 
-The main `docker-compose.yml` defines at least:
-- `postgres` — PostgreSQL 18, persistent `postgres_data` volume, loopback-bound host port by default;
-- `app` — production Cascadia application, persistent app storage and vault volumes, waits for PostgreSQL health, runs `scripts/boot-migrate.ts` before `npm run serve`;
-- `rabbitmq` — message broker with persistent volume and loopback-bound ports by default;
-- `jobs-worker` — background jobs and default Node/OCCT CAD conversion;
-- additional development/profile services for CAD conversion, CAD generation, FreeCAD, KiCad, firmware, simulation, and pgAdmin.
+1. Review the branch and working tree. Archive tracked files and intended new source/migration files from the working tree. Exclude local environmental configuration, overrides and backups.
+2. Run `npm run build` in the existing Node build image. Copy cached dependencies into a temporary writable volume mounted at `/app/node_modules`; Vite writes `.vite-temp`. Preserve the original dependency volume. Package `dist/cascadia`, `.output/cascadia` and the migration directory into the app image.
+3. Use the existing single-server Compose project, local env/override and a final app image override. Before rollout confirm that the effective database target and startup command match the running app. For a release with no pending migrations, use the existing serve-only startup and `docker compose up -d --no-deps --no-build --pull never --wait app` with that Compose configuration. Rebuild and deploy the worker separately only when required.
+4. Compare container IDs and mounts and check root, Parts and health responses, live OpenAPI and served assets.
 
-This is a source configuration summary, not a statement that the containers are currently running.
-
-## Current deployment state
-
-- Production build succeeded at commit `2844d67`.
-- Strict typecheck succeeded at commit `cd5f0b4`.
-- No successful first application startup or browser login has been recorded.
-- No successful application of migrations 0017/0018 to the local PLM database has been recorded in this handover.
-- The owner states that the existing PLM database is empty and wants it reused rather than creating another database.
-- Current PostgreSQL container status and actual connection URL have not yet been verified in this session.
-
-## Local-only deployment files
-
-The owner reported these untracked files in the local working tree:
-- `docs/orchestration/deployments/single-server/.env.backup`
-- `docs/orchestration/deployments/single-server/docker-compose.override.yml`
-
-They may contain deployment-specific settings or secrets. Do not commit, print, delete, or overwrite them. The GitHub copy of the override was not established as present.
-
-## Database and migration rules
-
-- Never place secret values or connection strings in this document.
-- The repository's `docs/deployment/upgrading.md` says fresh installs use `npm run db:migrate`; `db:push` is for development/CI/throwaway demo databases, not the released upgrade path.
-- Main Compose app startup runs the guarded `scripts/boot-migrate.ts` before serving.
-- `db:check-migrations` is a schema-equivalence check that requires two database URLs and writes to both; it is not a prerequisite for starting the local empty instance.
-- Do not run `db:drop`, `db:reset`, `db:reset:seed`, `db:push --force`, or `docker compose down -v` without explicit confirmation of the exact target and effect.
-- Before running tests against the existing database, inspect test bootstrap and cleanup behavior. The owner prefers reusing the existing empty database and does not want an extra test database created by default.
-
-## Next deployment action
-
-Inspect the already prepared single-server configuration and the actual running Compose/PostgreSQL state. Then bring up the intended stack and let the documented boot migration guard handle the fresh database. Do not restart from scratch or regenerate environment files.
+Migration upgrades use `npm run db:migrate` under the existing app configuration and require explicit authorization against the verified target. Keep database secrets and local overrides out of Git. Do not use reset, schema push, or volume removal against the working stack. See the [upgrade guide](../deployment/upgrading.md).

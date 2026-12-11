@@ -1,6 +1,6 @@
 # Architecture and workflow decisions
 
-Last reconciled: 2026-12-09
+Last reconciled: 2026-12-11
 
 These decisions summarize agreements made during the Abelle PLM project. Revisit them only when new evidence or a changed requirement justifies doing so; record superseding decisions here.
 
@@ -40,10 +40,26 @@ The file storage backend and PostgreSQL cannot participate in one distributed AC
 
 Use focused Git branches and pull requests. Do not reset, clean, or overwrite local user files/configuration. Do not merge PRs or retarget their base without explicit owner approval.
 
-## D-010 — Current empty database is the intended working database
+## D-010 — Preserve the existing working database
 
-The owner has stated that the currently configured PLM database is empty and prefers using it for this deployment and validation rather than creating an additional database. Respect this preference. Before running tests, inspect their cleanup/reset behavior and verify the exact connection target. Do not silently create a second database or run destructive commands against an unknown target.
+Use the existing database cascadia for the deployment. It now contains user data. Test cleanup needs a separately approved isolated target. Live changes to user data require explicit authorization.
 
 ## D-011 — Repository docs are the cross-session memory
 
 The durable project state belongs in `docs/project/` and agent instructions in root `AGENTS.md`. Update these records after meaningful implementation, testing, deployment, or architecture decisions. Chat history is not the authoritative project ledger.
+
+## D-012 — A checkout belongs to its original generation
+
+Every new claim gets a new sequence generation. Mutation and release use the original token captured for that session. Polling may report lock status but cannot replace the token. CAD finalize attempts have a separate fence.
+
+## D-013 — Assembly checkout is atomic
+
+Resolve the BOM, serialize against BOM writers, and create working copies, ECO entries and new claims in a PostgreSQL transaction. A conflict rolls back new work. Existing claims held by the same user retain their generation. Library Parts remain in the structure and are excluded from locking.
+
+## D-014 — BOM spans Designs
+
+BOM and Child Part may connect Parts across Design boundaries in either direction, including Library, subject to access, version resolution and cycle checks. A Design transfer preserves edge identities, endpoints and occurrence metadata.
+
+## D-015 — Design transfer preserves identity and historical context
+
+Source and destination membership changes are recorded in paired commits. Current lists follow the new owner. Historical views follow commit membership. Placement rows preserve access to File Versions from the original context, while the destination sees the same File Versions and physical bytes. Unsupported dependencies or active work cause atomic refusal.

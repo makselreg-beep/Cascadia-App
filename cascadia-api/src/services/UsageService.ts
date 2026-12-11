@@ -13,6 +13,7 @@ import { NotFoundError, ValidationError } from '../errors'
 import { getTypeHandler } from '../items/type-handlers'
 import { extensionRowCopy } from '../items/type-handlers/copy'
 import { publishStructureEdges } from '../items/structure-events'
+import { lockBomParents } from './bom-lock'
 import { BranchService } from './BranchService'
 import { LifecycleService } from './LifecycleService'
 import { ThreadCacheService } from './ThreadCacheService'
@@ -715,6 +716,13 @@ export class UsageService {
       const copiedEdges: Array<typeof itemRelationships.$inferSelect> = []
       const nestedReusedIds = new Set<string>()
 
+      await lockBomParents(
+        tx,
+        bomRelationships.flatMap(({ sourceId }) => {
+          const usageId = itemIdMap.get(sourceId)
+          return usageId ? [usageId] : []
+        }),
+      )
       for (const rel of bomRelationships) {
         const newSourceId = itemIdMap.get(rel.sourceId)
         const newTargetId = itemIdMap.get(rel.targetId)

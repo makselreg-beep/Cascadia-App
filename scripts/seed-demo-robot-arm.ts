@@ -60,6 +60,7 @@ import {
   sanitizeFilename,
 } from '@cascadia/api/vault/utils/file-utils'
 import { takeFirst } from '@cascadia/api/db/take-first'
+import { lockBomParents } from '@cascadia/api/services/bom-lock'
 import { DemoDataMissing } from './demo-seed-types.ts'
 import type { DatasetResult } from './demo-seed-types.ts'
 
@@ -477,6 +478,10 @@ export async function seedRobotArm(): Promise<DatasetResult> {
     }
 
     relCount = relRows.length
+    await lockBomParents(
+      tx,
+      relRows.map(({ sourceId }) => sourceId),
+    )
     for (const batch of chunk(relRows, 500)) {
       await tx.insert(itemRelationships).values(batch)
     }

@@ -3,18 +3,27 @@
 
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Edit,
   GitBranch,
   Loader2,
-  Lock,
   Save,
   Search,
   Trash2,
   X,
 } from 'lucide-react'
+import { PartCheckoutAction } from './PartCheckoutAction'
+import { PartMoveToDesign } from './PartMoveToDesign'
+import { PartAssemblyCheckoutResult } from './PartAssemblyCheckoutResult'
+import {
+  assemblyCheckoutClaims,
+  checkinPartAssembly,
+  usePartAssemblyCheckout,
+} from './usePartAssemblyCheckout'
+import type { PartCheckoutMode } from './PartCheckoutAction'
+import type { AssemblyCheckoutSummary } from './PartAssemblyCheckoutResult'
 import type { Part } from '@cascadia/commons/items/types/part'
 import type { Design } from '@cascadia/commons/types/design'
 import type { EnrichmentResult } from '@/components/items/useDropEnrichment'
@@ -238,7 +247,18 @@ export function PartDetail({
   const moduleTabs = getPartTabs().filter((tab) =>
     isModuleOn(enabledModules, tab.module),
   )
-  const [isCheckoutDialogOpen, setIsCheckoutDialogOpen] = useState(false)
+  const [checkoutDialogMode, setCheckoutDialogMode] = useState<
+    'edit' | 'checkout' | 'assembly' | null
+  >(null)
+  const [assemblyCheckoutResult, setAssemblyCheckoutResult] = useState<{
+    summary: AssemblyCheckoutSummary
+    currentItemId?: string
+    branchId: string
+    scope: string
+  } | null>(null)
+  const checkoutPartAssembly = usePartAssemblyCheckout()
+  const [checkoutBusy, setCheckoutBusy] = useState(false)
+  const checkoutInFlight = useRef(false)
   const [isImpactDialogOpen, setIsImpactDialogOpen] = useState(false)
   const [attributes, setAttributes] = useState<Record<string, unknown>>(
     initialPart?.attributes ?? {},
@@ -344,6 +364,7 @@ export function PartDetail({
   // version directly (BOM, relationships load against the right item). Tag
   // and commit contexts are read-only snapshots, displayed in place.
   useEffect(() => {
+    if (assemblyCheckoutResult) return
     const resolvedItemId = versionAtContext.data?.resolvedItemId
     if (
       (context.type === 'branch' || context.type === 'main') &&
@@ -366,7 +387,14 @@ export function PartDetail({
         replace: true,
       } as any)
     }
-  }, [versionAtContext.data, context, part.id, activeTab, navigate])
+  }, [
+    assemblyCheckoutResult,
+    versionAtContext.data,
+    context,
+    part.id,
+    activeTab,
+    navigate,
+  ])
 
   // Check if current context is a workspace branch
   // Whether the viewing context is a workspace branch, read through the
@@ -464,6 +492,25 @@ export function PartDetail({
     context,
     editContext,
   })
+  const checkoutScope = JSON.stringify([
+    currentPart.id,
+    context.type,
+    editLock.lockBranchId,
+  ])
+  const activeCheckoutScope = useRef<string | null>(checkoutScope)
+  const assemblyMasterId = currentPart.masterId ?? currentPart.id
+  const assemblyBranchId = editLock.lockBranchId
+  const canCheckinAssembly = Boolean(
+    assemblyMasterId &&
+    assemblyBranchId &&
+    assemblyCheckoutClaims(assemblyMasterId, assemblyBranchId).length,
+  )
+  useEffect(() => {
+    activeCheckoutScope.current = checkoutScope
+    return () => {
+      activeCheckoutScope.current = null
+    }
+  }, [checkoutScope])
 
   // File content is part of the item revision. It may only change while this
   // exact version is editable and checked out by the current user. In
@@ -478,20 +525,137 @@ export function PartDetail({
     !editContext.isBranchLocked &&
     editLock.heldByMe
 
-  const handleEdit = async () => {
+  const runCheckout = async (
+    action: 'checkout' | 'checkin',
+    editAfter = false,
+  ) => {
+    if (checkoutInFlight.current) return
+    checkoutInFlight.current = true
+    setCheckoutBusy(true)
+    try {
+      if (action === 'checkin') {
+        if (!editLock.getGeneration()) {
+          throw new Error(
+            'Check in from the tab that acquired this checkout, or use Edit to reopen the checkout before checking in.',
+          )
+        }
+        await editLock.checkin()
+      } else {
+        const branchItem = await editLock.acquire()
+        if (activeCheckoutScope.current === checkoutScope) {
+          if (editAfter) {
+            setPart(currentPart)
+            setIsEditing(true)
+          }
+          if (
+            branchItem.currentItemId &&
+            branchItem.currentItemId !== currentPart.id
+          ) {
+            navigate({
+              to: '/parts/$id',
+              params: { id: branchItem.currentItemId },
+              search: { branch: editLock.lockBranchId, tab: activeTab },
+            } as any)
+          }
+        }
+      }
+      void invalidate('branch-items')
+    } catch (error) {
+      void editLock.refreshStatus()
+      handleError(error, {
+        title:
+          action === 'checkin'
+            ? 'Cannot check in part'
+            : 'Cannot check out part',
+        presentation: 'toast',
+      })
+    } finally {
+      checkoutInFlight.current = false
+      setCheckoutBusy(false)
+    }
+  }
+
+  const submitAssemblyCheckout = async (branchId: string) => {
+    if (!currentPart.id)
+      throw new Error('A saved part is required for checkout')
+    const { currentItemId, summary } = await checkoutPartAssembly(
+      currentPart.id,
+      currentPart.masterId,
+      branchId,
+      editLock.captureConfirmedCheckout,
+    )
+    if (activeCheckoutScope.current === checkoutScope) {
+      setAssemblyCheckoutResult({
+        summary,
+        currentItemId,
+        branchId,
+        scope: checkoutScope,
+      })
+    }
+  }
+
+  const runAssemblyCheckout = async (branchId: string) => {
+    if (checkoutInFlight.current) return
+    checkoutInFlight.current = true
+    setCheckoutBusy(true)
+    try {
+      await submitAssemblyCheckout(branchId)
+    } catch (error) {
+      void editLock.refreshStatus()
+      handleError(error, {
+        title: 'Cannot check out assembly',
+        presentation: 'toast',
+      })
+    } finally {
+      checkoutInFlight.current = false
+      setCheckoutBusy(false)
+    }
+  }
+
+  const handleCheckout = (mode: PartCheckoutMode) => {
     if (needsCheckout) {
-      setIsCheckoutDialogOpen(true)
+      setCheckoutDialogMode(mode === 'assembly' ? 'assembly' : 'checkout')
+    } else if (mode === 'item') {
+      void runCheckout('checkout')
+    } else if (editLock.lockBranchId) {
+      void runAssemblyCheckout(editLock.lockBranchId)
+    }
+  }
+
+  const handleAssemblyCheckin = async () => {
+    if (!assemblyMasterId || !assemblyBranchId || checkoutInFlight.current)
+      return
+    checkoutInFlight.current = true
+    setCheckoutBusy(true)
+    try {
+      await checkinPartAssembly(assemblyMasterId, assemblyBranchId)
+      showSuccess('Assembly checked in')
+    } catch (error) {
+      handleError(error, {
+        title: 'Some assembly checkouts could not be released',
+        presentation: 'toast',
+      })
+    } finally {
+      void invalidate('branch-items', 'parts', 'change-orders')
+      checkoutInFlight.current = false
+      setCheckoutBusy(false)
+    }
+  }
+
+  const handleEdit = () => {
+    if (needsCheckout) {
+      setCheckoutDialogMode('edit')
       return
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock) {
-      try {
-        await editLock.acquire()
-      } catch (error) {
-        handleError(error, { title: 'Cannot edit item' })
-        return
-      }
+    if (
+      !isCreateMode &&
+      editLock.canLock &&
+      !(editLock.heldByMe && editLock.getGeneration())
+    ) {
+      void runCheckout('checkout', true)
+      return
     }
     setPart(currentPart)
     setIsEditing(true)
@@ -504,8 +668,10 @@ export function PartDetail({
   // component survives the param change, so `isEditing` carries over and the
   // working copy drops into the form via the initialPart effect above.
   const handleCheckoutComplete = (branchId: string, currentItemId?: string) => {
-    setPart(currentPart)
-    setIsEditing(true)
+    if (checkoutDialogMode === 'edit') {
+      setPart(currentPart)
+      setIsEditing(true)
+    }
     if (currentItemId && currentItemId !== currentPart.id) {
       navigate({
         to: '/parts/$id',
@@ -516,6 +682,25 @@ export function PartDetail({
     }
     // The branch still tracks the row this page is showing — edit in place.
     setContext({ type: 'branch', branchId })
+  }
+
+  const closeAssemblyCheckoutResult = () => {
+    setAssemblyCheckoutResult(null)
+    if (
+      !assemblyCheckoutResult ||
+      assemblyCheckoutResult.scope !== checkoutScope
+    )
+      return
+    const { currentItemId, branchId } = assemblyCheckoutResult
+    if (currentItemId && currentItemId !== currentPart.id) {
+      navigate({
+        to: '/parts/$id',
+        params: { id: currentItemId },
+        search: { branch: branchId, tab: activeTab },
+      } as any)
+    } else if (branchId !== editLock.lockBranchId) {
+      setContext({ type: 'branch', branchId })
+    }
   }
 
   const handleSave = async () => {
@@ -682,23 +867,26 @@ export function PartDetail({
                     {currentPart.productFamilyCode} / {currentPart.variantCode}
                   </Badge>
                 )}
-                {!isCreateMode && editLock.status?.isCheckedOut && (
-                  <Badge
-                    variant="outline"
-                    className="text-sm text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-700"
-                  >
-                    <Lock className="h-3 w-3 mr-1" />
-                    {editLock.heldByMe
-                      ? 'Checked out by you'
-                      : `Checked out by ${editLock.lockHolderLabel}`}
-                  </Badge>
-                )}
               </div>
               <p className="text-slate-600 dark:text-slate-400 mt-1">
                 {isCreateMode
                   ? 'Enter the details for the new part'
                   : `Revision ${currentPart.revision} • ${currentPart.name || 'Unnamed'}`}
               </p>
+              {!isCreateMode &&
+                parentDesign &&
+                parentDesign.id === currentPart.designId && (
+                  <p className="mt-1 text-sm">
+                    <span className="text-muted-foreground">Design </span>
+                    <Link
+                      to="/designs/$id"
+                      params={{ id: parentDesign.id }}
+                      className="font-medium text-primary underline underline-offset-2"
+                    >
+                      {parentDesign.name}
+                    </Link>
+                  </p>
+                )}
             </div>
           </div>
 
@@ -752,7 +940,8 @@ export function PartDetail({
                               onClick={handleEdit}
                               disabled={
                                 (!isEditable && !needsCheckout) ||
-                                editLock.lockedByOther
+                                editLock.lockedByOther ||
+                                checkoutBusy
                               }
                             >
                               {needsCheckout ? (
@@ -775,7 +964,8 @@ export function PartDetail({
                       onClick={handleEdit}
                       disabled={
                         (!isEditable && !needsCheckout) ||
-                        editLock.lockedByOther
+                        editLock.lockedByOther ||
+                        checkoutBusy
                       }
                     >
                       {needsCheckout ? (
@@ -786,6 +976,48 @@ export function PartDetail({
                       {editButtonLabel}
                     </Button>
                   )}
+                  {!isCreateMode && (
+                    <PartCheckoutAction
+                      checkedOut={editLock.status?.isCheckedOut ?? false}
+                      heldByMe={editLock.heldByMe}
+                      owner={editLock.lockHolderLabel}
+                      canCheckout={
+                        needsCheckout ||
+                        (isEditable &&
+                          editLock.canLock &&
+                          !editLock.isLoadingCheckout &&
+                          !(
+                            editContext?.lockBranchId ===
+                              editLock.lockBranchId &&
+                            editContext?.isBranchLocked
+                          ))
+                      }
+                      busy={checkoutBusy}
+                      onCheckout={handleCheckout}
+                      onCheckin={() => void runCheckout('checkin')}
+                    />
+                  )}
+                  {!isCreateMode && canCheckinAssembly && (
+                    <Button
+                      variant="outline"
+                      disabled={checkoutBusy}
+                      onClick={() => void handleAssemblyCheckin()}
+                    >
+                      Check in assembly
+                    </Button>
+                  )}
+                  {context.type === 'main' &&
+                    !isCreateMode &&
+                    currentPart.id &&
+                    currentPart.designId &&
+                    parentDesign?.id === currentPart.designId && (
+                      <PartMoveToDesign
+                        key={currentPart.id}
+                        itemId={currentPart.id}
+                        sourceDesignId={currentPart.designId}
+                        sourceDesignLabel={`${parentDesign.code} - ${parentDesign.name}`}
+                      />
+                    )}
                   {onDelete && (
                     <Button
                       variant="destructive"
@@ -1097,12 +1329,26 @@ export function PartDetail({
         {/* Checkout Dialog for released items */}
         {!isCreateMode && currentPart.id && currentPart.designId && (
           <CheckoutDialog
-            open={isCheckoutDialogOpen}
-            onOpenChange={setIsCheckoutDialogOpen}
+            open={checkoutDialogMode !== null}
+            onOpenChange={(open) => {
+              if (!open) setCheckoutDialogMode(null)
+            }}
             itemId={currentPart.id}
             itemNumber={currentPart.itemNumber ?? ''}
             designId={currentPart.designId}
+            checkoutAssembly={
+              checkoutDialogMode === 'assembly'
+                ? submitAssemblyCheckout
+                : undefined
+            }
             onCheckoutComplete={handleCheckoutComplete}
+          />
+        )}
+
+        {assemblyCheckoutResult && (
+          <PartAssemblyCheckoutResult
+            summary={assemblyCheckoutResult.summary}
+            onClose={closeAssemblyCheckoutResult}
           />
         )}
 

@@ -26,17 +26,22 @@ import { db } from '../../db'
 import {
   branchItems,
   branches,
-  designs,
   itemRelationships,
   items,
   parts,
 } from '../../db/schema'
 import {
   AlreadyExistsError,
+  ConflictError,
   NotFoundError,
   ValidationError,
 } from '../../errors'
 import { isUniqueViolation } from '../../errors/pg'
+import {
+  assemblyChildRelationshipTypes,
+  isAssemblyChildRelationship,
+  lockBomParents,
+} from '../../services/bom-lock'
 import { resolveEdgeGuardEnd } from '../traceability-relationships'
 import {
   hasRelationshipEffect,
@@ -154,29 +159,21 @@ function referenceDesignatorMatches(
  * Extracted from ItemService to keep relationship logic isolated
  */
 export class ItemRelationshipService {
-  /**
-   * Keep direct BOM writes inside the scope the structure editor exposes:
-   * Part -> Part in one design, with Library parts as the only cross-design
-   * targets. A part pulled in as a usage has the target design's `designId`,
-   * so it passes the same-design rule while retaining `usageOf` traceability.
-   *
-   * Cross-design references are a separate model (`design_cross_references`).
-   * Their materialisation flow writes the inherited external edges directly;
-   * this guard is for user/API relationship creation and batch import, where
-   * accepting a wider graph than the picker can later edit creates stranded
-   * BOM lines.
-   */
-  private static async assertBomTargetScope(
+  /** Validate assembly endpoints independently of their Design ownership. */
+  private static async assertBomEnds(
     relationships: Array<{
       sourceId: string
       targetId: string
       relationshipType: string
     }>,
     batch = false,
+    tx?: TransactionClient,
   ): Promise<void> {
     const bomRelationships = relationships
       .map((relationship, index) => ({ relationship, index }))
-      .filter(({ relationship }) => relationship.relationshipType === 'BOM')
+      .filter(({ relationship }) =>
+        isAssemblyChildRelationship(relationship.relationshipType),
+      )
 
     if (bomRelationships.length === 0) return
 
@@ -188,37 +185,16 @@ export class ItemRelationshipService {
         ]),
       ),
     ]
-    const itemRows = await db
+    const client = tx ?? db
+    const itemRows = await client
       .select({
         id: items.id,
         designId: items.designId,
         itemType: items.itemType,
-        itemNumber: items.itemNumber,
       })
       .from(items)
       .where(inArray(items.id, itemIds))
     const itemById = new Map(itemRows.map((item) => [item.id, item]))
-
-    const targetDesignIds = [
-      ...new Set(
-        bomRelationships
-          .map(({ relationship }) => itemById.get(relationship.targetId))
-          .map((item) => item?.designId)
-          .filter((id): id is string => id !== null && id !== undefined),
-      ),
-    ]
-    const targetDesignRows =
-      targetDesignIds.length === 0
-        ? []
-        : await db
-            .select({ id: designs.id, designType: designs.designType })
-            .from(designs)
-            .where(inArray(designs.id, targetDesignIds))
-    const libraryDesignIds = new Set(
-      targetDesignRows
-        .filter((design) => design.designType === 'Library')
-        .map((design) => design.id),
-    )
 
     const fieldErrors: Array<{
       field: string
@@ -242,25 +218,18 @@ export class ItemRelationshipService {
         continue
       }
 
-      const sameDesign =
-        source.designId !== null && source.designId === target.designId
-      const libraryTarget =
-        target.designId !== null && libraryDesignIds.has(target.designId)
-
-      if (!sameDesign && !libraryTarget) {
+      if (!source.designId || !target.designId) {
         fieldErrors.push({
           field,
-          message:
-            `BOM target ${target.itemNumber} must belong to the source ` +
-            'design or a Library design; pull it in as a local usage first',
-          code: 'BOM_TARGET_OUT_OF_SCOPE',
+          message: 'Both BOM parts must belong to a Design',
+          code: 'BOM_DESIGN_REQUIRED',
         })
       }
     }
 
     if (fieldErrors.length > 0) {
       throw new ValidationError(
-        'BOM relationships are limited to the source design and libraries',
+        'Invalid BOM relationship endpoints',
         fieldErrors,
       )
     }
@@ -1146,11 +1115,26 @@ export class ItemRelationshipService {
     targetItemId: string
     userId: string
     tx?: TransactionClient
+    deferredThreadInvalidations?: Set<string>
   }): Promise<void> {
     const { sourceItemId, targetItemId, userId, tx } = options
-    const executor = tx ?? db
+    if (!tx) {
+      const deferred = options.deferredThreadInvalidations ?? new Set<string>()
+      await db.transaction((copyTx) =>
+        this.copyRelationshipsToItem({
+          ...options,
+          tx: copyTx,
+          deferredThreadInvalidations: deferred,
+        }),
+      )
+      if (!options.deferredThreadInvalidations && deferred.size > 0) {
+        ThreadCacheService.invalidateForItemsSoon([...deferred])
+      }
+      return
+    }
+    await lockBomParents(tx, [sourceItemId, targetItemId])
 
-    const sourceRelationships = await executor
+    const sourceRelationships = await tx
       .select()
       .from(itemRelationships)
       .where(eq(itemRelationships.sourceId, sourceItemId))
@@ -1170,7 +1154,7 @@ export class ItemRelationshipService {
     // the edge was made — so the copy is suspect on the branch like any
     // other, instead of a revision that silently skips the one check the
     // flag exists for. Main's own rows are left as they are.
-    const [source] = await executor
+    const [source] = await tx
       .select({ revision: items.revision })
       .from(items)
       .where(eq(items.id, sourceItemId))
@@ -1202,7 +1186,7 @@ export class ItemRelationshipService {
       })
     }
 
-    await executor
+    await tx
       .insert(itemRelationships)
       .values(
         sourceRelationships.map((rel) => ({
@@ -1223,7 +1207,12 @@ export class ItemRelationshipService {
 
     // A cached thread of either item's lineage read these edges on the old
     // row; the copy is a new version row the branch now answers with.
-    ThreadCacheService.invalidateForItemsSoon([sourceItemId, targetItemId])
+    if (options.deferredThreadInvalidations) {
+      options.deferredThreadInvalidations.add(sourceItemId)
+      options.deferredThreadInvalidations.add(targetItemId)
+    } else {
+      ThreadCacheService.invalidateForItemsSoon([sourceItemId, targetItemId])
+    }
   }
 
   /**
@@ -1240,8 +1229,14 @@ export class ItemRelationshipService {
     relationshipType: string,
     source: PersistedItem | null,
     target: PersistedItem | null,
+    client: TransactionClient | typeof db = db,
   ): Promise<void> {
-    if (!catalogEntry(relationshipType)?.acyclic || !source || !target) {
+    const assemblyChild = isAssemblyChildRelationship(relationshipType)
+    if (
+      (!assemblyChild && !catalogEntry(relationshipType)?.acyclic) ||
+      !source ||
+      !target
+    ) {
       return
     }
     const refuse = (why: string): never => {
@@ -1253,12 +1248,12 @@ export class ItemRelationshipService {
     const visited = new Set<string>([target.masterId])
     let frontier = [target.masterId]
     while (frontier.length > 0) {
-      const rows = await db
+      const rows = await client
         .select({ id: items.id })
         .from(items)
         .where(inArray(items.masterId, frontier))
       if (rows.length === 0) break
-      const edges = await db
+      const edges = await client
         .select({ targetId: itemRelationships.targetId })
         .from(itemRelationships)
         .where(
@@ -1267,11 +1262,16 @@ export class ItemRelationshipService {
               itemRelationships.sourceId,
               rows.map((row) => row.id),
             ),
-            eq(itemRelationships.relationshipType, relationshipType),
+            assemblyChild
+              ? inArray(
+                  itemRelationships.relationshipType,
+                  assemblyChildRelationshipTypes,
+                )
+              : eq(itemRelationships.relationshipType, relationshipType),
           ),
         )
       if (edges.length === 0) break
-      const descendants = await db
+      const descendants = await client
         .select({ masterId: items.masterId })
         .from(items)
         .where(
@@ -1371,7 +1371,7 @@ export class ItemRelationshipService {
       sourceItem,
       targetItemForEvent,
     )
-    await this.assertBomTargetScope([{ sourceId, targetId, relationshipType }])
+    await this.assertBomEnds([{ sourceId, targetId, relationshipType }])
     if (!options?.bypassEditGuard) {
       await this.requireEdgeEditable(
         sourceItem,
@@ -1414,6 +1414,21 @@ export class ItemRelationshipService {
     let relationship: typeof itemRelationships.$inferSelect
     try {
       relationship = await db.transaction(async (tx) => {
+        if (isAssemblyChildRelationship(relationshipType)) {
+          await lockBomParents(tx, [sourceId, targetId], 'read')
+          await lockBomParents(tx, [sourceId])
+          await this.assertBomEnds(
+            [{ sourceId, targetId, relationshipType }],
+            false,
+            tx,
+          )
+          await this.assertNoDecompositionCycle(
+            relationshipType,
+            sourceItem,
+            targetItemForEvent,
+            tx,
+          )
+        }
         const inserted = takeFirst(
           await tx
             .insert(itemRelationships)
@@ -1638,7 +1653,7 @@ export class ItemRelationshipService {
     // delete so direct API and import callers cannot create an uneditable
     // cross-design structure or erase the old one with an invalid rebuild.
     if (relationships.length > 0) {
-      await this.assertBomTargetScope(relationships, true)
+      await this.assertBomEnds(relationships, true)
     }
 
     // Edit-lock policy: every distinct source item must be editable by the
@@ -1713,6 +1728,25 @@ export class ItemRelationshipService {
     let inserted: Array<typeof itemRelationships.$inferSelect>
     try {
       inserted = await db.transaction(async (tx) => {
+        const assemblyEdges = relationships.filter((rel) =>
+          isAssemblyChildRelationship(rel.relationshipType),
+        )
+        const replacementParents = replacementSources
+          .filter((rel) => isAssemblyChildRelationship(rel.relationshipType))
+          .map((rel) => rel.sourceId)
+        await lockBomParents(
+          tx,
+          [
+            ...replacementParents,
+            ...assemblyEdges.flatMap((rel) => [rel.sourceId, rel.targetId]),
+          ],
+          'read',
+        )
+        await lockBomParents(tx, [
+          ...replacementParents,
+          ...assemblyEdges.map((rel) => rel.sourceId),
+        ])
+        await this.assertBomEnds(relationships, true, tx)
         const cleared: Array<typeof itemRelationships.$inferSelect> = []
         if (options?.replaceExisting || replacementSources.length > 0) {
           const typesBySource = new Map<string, Set<string>>()
@@ -1722,7 +1756,8 @@ export class ItemRelationshipService {
             typesBySource.set(rel.sourceId, types)
           }
           for (const source of replacementSources) {
-            const types = typesBySource.get(source.sourceId) ?? new Set<string>()
+            const types =
+              typesBySource.get(source.sourceId) ?? new Set<string>()
             types.add(source.relationshipType)
             typesBySource.set(source.sourceId, types)
           }
@@ -1768,6 +1803,14 @@ export class ItemRelationshipService {
                 )
                 .returning()
             : []
+        for (const edge of assemblyEdges) {
+          await this.assertNoDecompositionCycle(
+            edge.relationshipType,
+            endTypes.get(edge.sourceId) ?? null,
+            endTypes.get(edge.targetId) ?? null,
+            tx,
+          )
+        }
         await this.clearDesignationOfNestedTargets(rows, tx)
 
         // Edges written or replaced here move whatever a module derives
@@ -1798,9 +1841,7 @@ export class ItemRelationshipService {
         // an identical one is both, since it is a new row. This path used to
         // record nothing at all.
         const actorBySource = new Map([
-          ...relationships.map(
-            (rel) => [rel.sourceId, rel.userId] as const,
-          ),
+          ...relationships.map((rel) => [rel.sourceId, rel.userId] as const),
           ...replacementSources.map(
             (source) => [source.sourceId, source.userId] as const,
           ),
@@ -1998,17 +2039,17 @@ export class ItemRelationshipService {
       .where(eq(itemRelationships.id, relationshipId))
       .limit(1)
 
-    const relationship = relationshipResults[0]
-    if (!relationship) {
+    const observed = relationshipResults[0]
+    if (!observed) {
       throw new NotFoundError('ItemRelationship', relationshipId)
     }
 
-    const sourceItem = await ItemService.findById(relationship.sourceId)
+    const sourceItem = await ItemService.findById(observed.sourceId)
     if (!options?.bypassEditGuard) {
       await this.requireEdgeEditable(
         sourceItem,
-        relationship.targetId,
-        relationship.relationshipType,
+        observed.targetId,
+        observed.relationshipType,
         userId,
       )
     }
@@ -2019,19 +2060,36 @@ export class ItemRelationshipService {
     // contract is already warn-and-continue — folding it in would turn a
     // history failure into a rolled-back BOM edit, which is a regression sold
     // as a fix.
-    const targetItemForEvent = await ItemService.findById(relationship.targetId)
-    await db.transaction(async (tx) => {
-      await tx
+    const targetItemForEvent = await ItemService.findById(observed.targetId)
+    const relationship = await db.transaction(async (tx) => {
+      const isBom = isAssemblyChildRelationship(observed.relationshipType)
+      if (isBom) {
+        await lockBomParents(tx, [observed.sourceId])
+      }
+      const [removed] = await tx
         .delete(itemRelationships)
-        .where(eq(itemRelationships.id, relationshipId))
+        .where(
+          and(
+            eq(itemRelationships.id, relationshipId),
+            isBom
+              ? eq(itemRelationships.targetId, observed.targetId)
+              : undefined,
+          ),
+        )
+        .returning()
+      if (!removed) {
+        if (isBom)
+          throw new ConflictError('BOM line changed. Reload and retry.')
+        throw new NotFoundError('ItemRelationship', relationshipId)
+      }
 
       // An edge removed moves whatever a module derives from its type,
       // whichever path removed it.
       if (targetItemForEvent) {
-        await runRelationshipEffects(tx, relationship.relationshipType, {
+        await runRelationshipEffects(tx, removed.relationshipType, {
           cause: 'unlink',
           actorId: userId,
-          sourceId: relationship.sourceId,
+          sourceId: removed.sourceId,
           targetMasterIds: [targetItemForEvent.masterId],
         })
       }
@@ -2043,17 +2101,14 @@ export class ItemRelationshipService {
         await publishDomainEvent(tx, RELATIONSHIP_REMOVED, {
           actorId: userId,
           subject: {
-            id: relationship.sourceId,
+            id: removed.sourceId,
             masterId: sourceItem.masterId,
           },
           context: { designId: sourceItem.designId ?? undefined },
-          payload: structurePayload(
-            relationship,
-            sourceItem,
-            targetItemForEvent,
-          ),
+          payload: structurePayload(removed, sourceItem, targetItemForEvent),
         })
       }
+      return removed
     })
 
     // Track relationship removal in history
@@ -2152,13 +2207,13 @@ export class ItemRelationshipService {
     const { ItemService } = await import('./ItemService')
 
     // Get current relationship before updating
-    const [existing] = await db
+    const [observed] = await db
       .select()
       .from(itemRelationships)
       .where(eq(itemRelationships.id, relationshipId))
       .limit(1)
 
-    if (!existing) {
+    if (!observed) {
       throw new Error(`Relationship ${relationshipId} not found`)
     }
 
@@ -2166,43 +2221,39 @@ export class ItemRelationshipService {
       data.option === undefined
         ? undefined
         : await this.normalizeOption(
-            existing.sourceId,
-            existing.relationshipType,
+            observed.sourceId,
+            observed.relationshipType,
             data.option,
           )
     const targetMakeCode =
       data.targetMakeCode === undefined
         ? undefined
         : await this.normalizeTargetMake(
-            existing.targetId,
-            existing.relationshipType,
+            observed.targetId,
+            observed.relationshipType,
             data.targetMakeCode,
           )
-    const metadata =
-      data.metadata === undefined
-        ? undefined
-        : withUserMetadata(existing.metadata, data.metadata)
     const referenceDesignator =
       data.referenceDesignator === undefined
         ? undefined
         : normalizeReferenceDesignator(data.referenceDesignator)
-    const nextOption = option === undefined ? existing.option : option
+    const nextOption = option === undefined ? observed.option : option
     const nextTargetMakeCode =
-      targetMakeCode === undefined ? existing.targetMakeCode : targetMakeCode
+      targetMakeCode === undefined ? observed.targetMakeCode : targetMakeCode
     const nextReferenceDesignator =
       referenceDesignator === undefined
-        ? existing.referenceDesignator
+        ? observed.referenceDesignator
         : referenceDesignator
     if (
-      optionConditionKey(nextOption) !== optionConditionKey(existing.option) ||
-      nextTargetMakeCode !== existing.targetMakeCode ||
+      optionConditionKey(nextOption) !== optionConditionKey(observed.option) ||
+      nextTargetMakeCode !== observed.targetMakeCode ||
       referenceDesignatorKey(
-        existing.relationshipType,
+        observed.relationshipType,
         nextReferenceDesignator,
       ) !==
         referenceDesignatorKey(
-          existing.relationshipType,
-          existing.referenceDesignator,
+          observed.relationshipType,
+          observed.referenceDesignator,
         )
     ) {
       // Changing the condition or the designators can collide with a sibling
@@ -2212,10 +2263,10 @@ export class ItemRelationshipService {
         .from(itemRelationships)
         .where(
           and(
-            ne(itemRelationships.id, existing.id),
-            eq(itemRelationships.sourceId, existing.sourceId),
-            eq(itemRelationships.targetId, existing.targetId),
-            eq(itemRelationships.relationshipType, existing.relationshipType),
+            ne(itemRelationships.id, observed.id),
+            eq(itemRelationships.sourceId, observed.sourceId),
+            eq(itemRelationships.targetId, observed.targetId),
+            eq(itemRelationships.relationshipType, observed.relationshipType),
             nextOption
               ? eq(itemRelationships.option, nextOption)
               : isNull(itemRelationships.option),
@@ -2223,7 +2274,7 @@ export class ItemRelationshipService {
               ? eq(itemRelationships.targetMakeCode, nextTargetMakeCode)
               : isNull(itemRelationships.targetMakeCode),
             referenceDesignatorMatches(
-              existing.relationshipType,
+              observed.relationshipType,
               nextReferenceDesignator,
             ),
           ),
@@ -2231,9 +2282,9 @@ export class ItemRelationshipService {
         .limit(1)
       if (collision.length > 0) {
         throw relationshipExistsError(
-          existing.sourceId,
-          existing.targetId,
-          existing.relationshipType,
+          observed.sourceId,
+          observed.targetId,
+          observed.relationshipType,
           nextReferenceDesignator,
         )
       }
@@ -2242,59 +2293,82 @@ export class ItemRelationshipService {
     // Edit-lock policy: relationship properties are source-item content
     if (!options?.bypassEditGuard) {
       await this.requireEdgeEditable(
-        await ItemService.findById(existing.sourceId),
-        existing.targetId,
-        existing.relationshipType,
+        await ItemService.findById(observed.sourceId),
+        observed.targetId,
+        observed.relationshipType,
         userId,
       )
     }
 
-    // Build update object with only provided fields
-    const updateData: Record<string, unknown> = {
-      modifiedBy: userId,
-      modifiedAt: new Date(),
-    }
-    if (data.quantity !== undefined) updateData.quantity = data.quantity
-    if (referenceDesignator !== undefined)
-      updateData.referenceDesignator = referenceDesignator
-    if (data.findNumber !== undefined) updateData.findNumber = data.findNumber
-    if (metadata !== undefined) updateData.metadata = metadata
-    if (option !== undefined) updateData.option = option
-    if (targetMakeCode !== undefined) updateData.targetMakeCode = targetMakeCode
-
-    // Which of the line's properties actually changed, hoisted above the
-    // write. The commit's own comparison below is computed two guards deep —
-    // inside a design *and* a branch resolution that does not run for an edge
-    // whose source has no design — so the event needs its own, available to
-    // both.
-    const metadataChanged =
-      metadata !== undefined && !sameUserMetadata(existing.metadata, metadata)
-    const changedFields = (
-      [
-        ['quantity', existing.quantity, data.quantity],
+    const {
+      updated,
+      existing,
+      sourceItem,
+      targetItem,
+      metadata,
+      metadataChanged,
+    } = await db.transaction(async (tx) => {
+      let currentLine = observed
+      if (isAssemblyChildRelationship(observed.relationshipType)) {
+        await lockBomParents(tx, [observed.sourceId])
+        const [locked] = await tx
+          .select()
+          .from(itemRelationships)
+          .where(eq(itemRelationships.id, relationshipId))
+        if (!locked) throw new NotFoundError('ItemRelationship', relationshipId)
+        if (locked.targetId !== observed.targetId)
+          throw new ConflictError('BOM line target changed. Reload and retry.')
+        currentLine = locked
+      }
+      const nextMetadata =
+        data.metadata === undefined
+          ? undefined
+          : withUserMetadata(currentLine.metadata, data.metadata)
+      // Build update object with only provided fields
+      const updateData: Record<string, unknown> = {
+        modifiedBy: userId,
+        modifiedAt: new Date(),
+      }
+      if (data.quantity !== undefined) updateData.quantity = data.quantity
+      if (referenceDesignator !== undefined)
+        updateData.referenceDesignator = referenceDesignator
+      if (data.findNumber !== undefined) updateData.findNumber = data.findNumber
+      if (nextMetadata !== undefined) updateData.metadata = nextMetadata
+      if (option !== undefined) updateData.option = option
+      if (targetMakeCode !== undefined)
+        updateData.targetMakeCode = targetMakeCode
+      // Which of the line's properties actually changed, hoisted above the
+      // write. The commit's own comparison below is computed two guards deep —
+      // inside a design *and* a branch resolution that does not run for an edge
+      // whose source has no design — so the event needs its own, available to
+      // both.
+      const didChangeMetadata =
+        nextMetadata !== undefined &&
+        !sameUserMetadata(currentLine.metadata, nextMetadata)
+      const changedFields = (
         [
-          'referenceDesignator',
-          existing.referenceDesignator,
-          referenceDesignator,
-        ],
-        ['findNumber', existing.findNumber, data.findNumber],
-        [
-          'option',
-          optionConditionKey(existing.option),
-          option === undefined ? undefined : optionConditionKey(option),
-        ],
-        ['targetMakeCode', existing.targetMakeCode, targetMakeCode],
-      ] as const
-    )
-      .filter(([, before, after]) => after !== undefined && before !== after)
-      .map(([field]): string => field)
-    // A JSON document, so compared by content rather than by reference.
-    if (metadataChanged) changedFields.push('metadata')
+          ['quantity', currentLine.quantity, data.quantity],
+          [
+            'referenceDesignator',
+            currentLine.referenceDesignator,
+            referenceDesignator,
+          ],
+          ['findNumber', currentLine.findNumber, data.findNumber],
+          [
+            'option',
+            optionConditionKey(currentLine.option),
+            option === undefined ? undefined : optionConditionKey(option),
+          ],
+          ['targetMakeCode', currentLine.targetMakeCode, targetMakeCode],
+        ] as const
+      )
+        .filter(([, before, after]) => after !== undefined && before !== after)
+        .map(([field]): string => field)
+      // A JSON document, so compared by content rather than by reference.
+      if (didChangeMetadata) changedFields.push('metadata')
+      const eventSource = await ItemService.findById(currentLine.sourceId, tx)
+      const eventTarget = await ItemService.findById(currentLine.targetId, tx)
 
-    const sourceItem = await ItemService.findById(existing.sourceId)
-    const targetItem = await ItemService.findById(existing.targetId)
-
-    const updated = await db.transaction(async (tx) => {
       let row: typeof itemRelationships.$inferSelect | undefined
       try {
         ;[row] = await tx
@@ -2307,9 +2381,9 @@ export class ItemRelationshipService {
         // sibling line on the same child; translate the index's refusal.
         if (isUniqueViolation(error, { table: 'item_relationships' })) {
           throw relationshipExistsError(
-            existing.sourceId,
-            existing.targetId,
-            existing.relationshipType,
+            currentLine.sourceId,
+            currentLine.targetId,
+            currentLine.relationshipType,
             nextReferenceDesignator,
           )
         }
@@ -2322,19 +2396,26 @@ export class ItemRelationshipService {
 
       // Nothing changed is not an edit, and the payload schema forbids an
       // empty `changedFields` anyway.
-      if (changedFields.length > 0 && sourceItem && targetItem) {
+      if (changedFields.length > 0 && eventSource && eventTarget) {
         await publishDomainEvent(tx, RELATIONSHIP_UPDATED, {
           actorId: userId,
-          subject: { id: existing.sourceId, masterId: sourceItem.masterId },
-          context: { designId: sourceItem.designId ?? undefined },
+          subject: { id: currentLine.sourceId, masterId: eventSource.masterId },
+          context: { designId: eventSource.designId ?? undefined },
           payload: {
-            ...structurePayload(row, sourceItem, targetItem),
+            ...structurePayload(row, eventSource, eventTarget),
             changedFields: [...changedFields],
           },
         })
       }
 
-      return row
+      return {
+        updated: row,
+        existing: currentLine,
+        sourceItem: eventSource,
+        targetItem: eventTarget,
+        metadata: nextMetadata,
+        metadataChanged: didChangeMetadata,
+      }
     })
 
     if (sourceItem?.designId) {

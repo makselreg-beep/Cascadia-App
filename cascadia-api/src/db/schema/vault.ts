@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -18,7 +19,7 @@ import { relations, sql } from 'drizzle-orm'
 import { checkoutGeneration } from './checkout-generations'
 import { users } from './users'
 import { items } from './items'
-import { branchItems, branches } from './versioning'
+import { branchItems, branches, commits } from './versioning'
 import type { AnyPgColumn } from 'drizzle-orm/pg-core'
 import type { OptionApplicability } from '@cascadia/commons/types/variants'
 
@@ -147,6 +148,27 @@ export const vaultFiles = pgTable(
     uniqueIndex('uq_vault_files_item_thumbnail')
       .on(table.itemId)
       .where(sql`${table.isItemThumbnail}`),
+  ],
+)
+
+/** Source-side placement at a transfer. Each vault row is one File Version. */
+export const vaultFileTransferPlacements = pgTable(
+  'vault_file_transfer_placements',
+  {
+    fileId: uuid('file_id')
+      .notNull()
+      .references(() => vaultFiles.id, { onDelete: 'restrict' }),
+    sourceExitCommitId: uuid('source_exit_commit_id')
+      .notNull()
+      .references(() => commits.id, { onDelete: 'restrict' }),
+    sourceBranchId: uuid('source_branch_id').references(() => branches.id, {
+      onDelete: 'restrict',
+    }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.fileId, table.sourceExitCommitId] }),
+    index('idx_vault_transfer_exit_commit').on(table.sourceExitCommitId),
+    index('idx_vault_transfer_source_branch').on(table.sourceBranchId),
   ],
 )
 

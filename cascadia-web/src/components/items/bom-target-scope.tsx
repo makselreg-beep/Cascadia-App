@@ -4,7 +4,7 @@
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Info } from 'lucide-react'
-import { designDetailQuery, entityQuery } from '@/query'
+import { entityQuery } from '@/query'
 import {
   itemSearchQuery,
   itemTextSearchQuery,
@@ -20,15 +20,7 @@ export const BOM_RELATIONSHIP_TYPE = 'BOM'
  */
 export const BOM_TARGET_ITEM_TYPE = 'Part'
 
-/**
- * How many candidates to fetch per scope once BOM has narrowed the picker.
- *
- * These dialogs filter what they fetched rather than asking the server to
- * search, so the fetch has to be wide enough to hold everything the box could
- * match. Unscoped that is hopeless and the list stays short; the design and
- * the library are each a bounded set, so fetch them whole and the filter
- * becomes complete. Per scope, so neither one can crowd out the other.
- */
+/** Maximum number of Parts per browse query. */
 export const BOM_TARGET_FETCH_LIMIT = 200
 
 /**
@@ -78,85 +70,43 @@ export interface TargetItem {
 }
 
 export interface BomTargetScope {
-  /** The chosen relationship type is BOM, so the target picker is confined. */
+  /** Whether the relationship is an assembly edge. */
   active: boolean
-  /** Design the picker is confined to. Undefined until the source item loads. */
+  /** Source Design for local results and external badges. */
   designId?: string
-  /** Design code (or name) for display, once it loads. */
-  designLabel?: string
   /** Master ID of the source item, so a picker can drop it from its own list. */
   sourceMasterId?: string
   /** The scope is still resolving — hold the search rather than run it unscoped. */
   loading: boolean
-  /** Restricted, but the source item is in no design: only the library is open. */
-  noDesign: boolean
 }
 
-/**
- * Work out whether a relationship picker is building BOM structure, and which
- * design it is building it in.
- *
- * A BOM line belongs to a design: parent and child are versioned together on
- * that design's branches, an ECO releases them together, and the structure
- * endpoints read the tree one design at a time. So BOM narrows the picker to
- * the source item's own design — plus the libraries (the Standard Library and
- * any user-created ones), whose parts are shared and are exactly what a BOM
- * reaches for in fasteners, electrical components and raw stock.
- * Every other relationship type is left unscoped; cross-design references are
- * the point of `Reference`, `Document`, and friends.
- *
- * The source item's design comes from its detail record, which the detail page
- * that hosts the dialog has already cached, so the usual case costs no request.
- */
+/** Resolve the source Design to prioritize local candidates and label external ones. */
 export function useBomTargetScope(
   itemId: string,
   relationshipType: string,
 ): BomTargetScope {
-  const active = relationshipType === BOM_RELATIONSHIP_TYPE
+  const active =
+    relationshipType === BOM_RELATIONSHIP_TYPE ||
+    relationshipType === 'Child Part'
 
   const { data: source, isPending: sourcePending } = useQuery(
     entityQuery<SourceItem>('items', itemId, 'item', active),
   )
   const designId = source?.designId ?? undefined
 
-  const { data: design } = useQuery(
-    designDetailQuery(designId ?? '', active && Boolean(designId)),
-  )
-
   if (!active) {
-    return { active: false, loading: false, noDesign: false }
+    return { active: false, loading: false }
   }
 
   return {
     active: true,
     designId,
-    designLabel: design ? design.code || design.name : undefined,
     sourceMasterId: source?.masterId,
     loading: sourcePending,
-    // A failed lookup lands here too, which is the safe side to fail on: the
-    // library alone beats a picker silently widened to every design.
-    noDesign: !sourcePending && !designId,
   }
 }
 
-/**
- * The items a relationship picker may offer, and why.
- *
- * Two modes, chosen by whether the user has typed a search term.
- *
- * **Browsing** (no term) lists what exists. Under BOM that is the source
- * item's design plus the libraries, each fetched on its own so neither
- * crowds the other out of the row limit; under any other type it is a short
- * by-type list.
- *
- * **Searching** (a term) asks the server, rather than filtering the browse
- * list in the page. Filtering the fetched rows meant the search box could only
- * ever find items inside the most recent `BROWSE_FETCH_LIMIT` of them — type an
- * item number that existed but sorted outside that window and the dialog said
- * "No items found" about a part sitting in the database. Scope is preserved
- * across the switch: a BOM search still asks only about the design and the
- * library.
- */
+/** Browse or search accessible Parts, prioritizing the source Design. */
 export function useRelationshipTargets({
   itemId,
   relationshipType,
@@ -190,14 +140,12 @@ export function useRelationshipTargets({
     ),
   )
 
-  const libraryBrowse = useQuery(
+  const allDesignsBrowse = useQuery(
     itemSearchQuery<TargetItem>(
       {
         itemType: BOM_TARGET_ITEM_TYPE,
         limit: BOM_TARGET_FETCH_LIMIT,
-        designScope: 'library',
-        // Sent so library hits come back flagged external to this design,
-        // which is what earns them their badge in the list
+        designScope: 'all',
         contextDesignId: scope.designId,
       },
       scope.active && !searching,
@@ -212,8 +160,6 @@ export function useRelationshipTargets({
   )
 
   // --- Searching ---
-  // Mirrors the browse split: `designScope` names one scope at a time, so BOM
-  // asks twice rather than widening to every design.
   const designSearch = useQuery(
     itemTextSearchQuery<TargetItem>(
       {
@@ -227,13 +173,13 @@ export function useRelationshipTargets({
     ),
   )
 
-  const librarySearch = useQuery(
+  const allDesignsSearch = useQuery(
     itemTextSearchQuery<TargetItem>(
       {
         q: debounced,
         types: [BOM_TARGET_ITEM_TYPE],
         limit: SEARCH_FETCH_LIMIT,
-        designScope: 'library',
+        designScope: 'all',
         contextDesignId: scope.designId,
       },
       scope.active && searching,
@@ -250,8 +196,8 @@ export function useRelationshipTargets({
   const candidates = useMemo(() => {
     const sources = scope.active
       ? searching
-        ? [designSearch.data, librarySearch.data]
-        : [designBrowse.data, libraryBrowse.data]
+        ? [designSearch.data, allDesignsSearch.data]
+        : [designBrowse.data, allDesignsBrowse.data]
       : [searching ? typeSearch.data : typeBrowse.data]
 
     // A term too short to send still narrows what is on screen, so the list
@@ -259,8 +205,7 @@ export function useRelationshipTargets({
     const narrow = !searching && debounced.length > 0
     const term = debounced.toLowerCase()
 
-    // Deduped by id because a library assembly's own design *is* the library,
-    // so both queries return the same rows
+    // The all-Design results can repeat candidates from the source Design.
     const byId = new Map<string, TargetItem>()
     for (const item of sources.flatMap((rows) => rows ?? [])) {
       // An item is never its own BOM child — by masterId, so the copies it has
@@ -286,10 +231,10 @@ export function useRelationshipTargets({
     searching,
     debounced,
     designBrowse.data,
-    libraryBrowse.data,
+    allDesignsBrowse.data,
     typeBrowse.data,
     designSearch.data,
-    librarySearch.data,
+    allDesignsSearch.data,
     typeSearch.data,
   ])
 
@@ -299,8 +244,8 @@ export function useRelationshipTargets({
     (scope.active
       ? scope.loading ||
         (searching
-          ? designSearch.isLoading || librarySearch.isLoading
-          : designBrowse.isLoading || libraryBrowse.isLoading)
+          ? designSearch.isLoading || allDesignsSearch.isLoading
+          : designBrowse.isLoading || allDesignsBrowse.isLoading)
       : searching
         ? typeSearch.isLoading
         : typeBrowse.isLoading) ||
@@ -320,22 +265,10 @@ export function BomScopeNotice({ scope }: { scope: BomTargetScope }) {
       <Info className="h-5 w-5 text-cyan-600 dark:text-cyan-400 flex-shrink-0 mt-0.5" />
       <div className="text-sm">
         <p className="font-medium text-cyan-900 dark:text-cyan-100">
-          BOM lines stay within one design
+          Child parts can belong to another Design
         </p>
         <p className="text-cyan-700 dark:text-cyan-300 mt-0.5">
-          {scope.noDesign ? (
-            <>
-              This item belongs to no design, so only library parts can be
-              added.
-            </>
-          ) : (
-            <>
-              Only parts in{' '}
-              <strong>{scope.designLabel ?? 'this item’s design'}</strong> and
-              the libraries can be added. To reference a part from another
-              design, use a different relationship type.
-            </>
-          )}
+          Search for a Part in any Design you can access.
         </p>
       </div>
     </div>

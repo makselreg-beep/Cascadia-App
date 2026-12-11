@@ -488,24 +488,6 @@ export class CommitService {
   ): Promise<Array<ItemHistoryEntry>> {
     const { untilCommitId, branchId } = options || {}
 
-    // Get all items with this masterId in this design — soft-deleted rows
-    // included, see the note on this method.
-    const itemVersionsList = await db
-      .select({
-        itemId: items.id,
-        masterId: items.masterId,
-      })
-      .from(items)
-      .where(
-        and(eq(items.masterId, itemMasterId), eq(items.designId, designId)),
-      )
-
-    if (itemVersionsList.length === 0) {
-      return []
-    }
-
-    const itemIds = itemVersionsList.map((i) => i.itemId)
-
     // If we have a cutoff commit, get its ancestor set for filtering
     let ancestorCommitIds: Set<string> | null = null
     if (untilCommitId) {
@@ -519,7 +501,10 @@ export class CommitService {
     }
 
     // Build the query conditions
-    const baseConditions = [inArray(itemVersions.itemId, itemIds)]
+    const baseConditions = [
+      eq(items.masterId, itemMasterId),
+      eq(commits.designId, designId),
+    ]
 
     // Determine branch filtering strategy
     let branchFilterCondition = null

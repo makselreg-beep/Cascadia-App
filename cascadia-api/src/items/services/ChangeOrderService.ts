@@ -873,6 +873,7 @@ export class ChangeOrderService {
     branchId: string,
     userId: string,
     outerTx?: TransactionClient,
+    deferredThreadInvalidations?: Set<string>,
   ): Promise<{
     workingCopy: typeof items.$inferSelect
     branchItem: typeof branchItems.$inferSelect
@@ -880,6 +881,7 @@ export class ChangeOrderService {
     // Initial state comes from the lifecycle (no fallback: every type has one)
     const initialState = await LifecycleService.getInitialStateId(
       sourceItem.itemType,
+      outerTx,
     )
 
     // Use branch-specific placeholder revision to allow multiple ECOs to have
@@ -894,6 +896,19 @@ export class ChangeOrderService {
     // split into a transaction for item creation plus a free-standing commit
     // no longer holds.
     return withTx(outerTx, async (tx) => {
+      // Match checkout's branch-first order before writing the working copy
+      // or tracking row. CommitService will reuse this lock for the HEAD update.
+      const branch = await BranchService.getByIdForUpdate(branchId, tx)
+      if (!branch) {
+        throw new NotFoundError('Branch', branchId, {
+          operation: 'createCommit',
+        })
+      }
+      if (branch.isLocked) {
+        throw new ValidationError('Cannot commit to a locked branch')
+      }
+      BranchService.assertNotArchived(branch, 'createCommit')
+
       // 1. Create the working copy with initial state and placeholder revision
       const workingCopyData = {
         masterId: sourceItem.masterId, // Same master - it's a new revision of the same logical item
@@ -936,6 +951,7 @@ export class ChangeOrderService {
         targetItemId: wc.id,
         userId,
         tx,
+        deferredThreadInvalidations,
       })
 
       // 3b. Carry the item's files onto the working copy, for the same reason
@@ -1041,10 +1057,15 @@ export class ChangeOrderService {
   static async inferChangeAction(
     itemType: string,
     state: string | null | undefined,
+    tx?: TransactionClient,
   ): Promise<'revise' | 'release' | null> {
     // A stateless item can take no action; there is no assumed default state
     if (state == null) return null
-    const validActions = await LifecycleService.getValidActions(itemType, state)
+    const validActions = await LifecycleService.getValidActions(
+      itemType,
+      state,
+      tx,
+    )
     if (validActions.includes('revise')) return 'revise'
     if (validActions.includes('release')) return 'release'
     return null
@@ -1249,32 +1270,18 @@ export class ChangeOrderService {
     // reports and `assertScopeMatchesBranchContent` refuses at release, with
     // no in-app way out.
     const isDeletedOnBranch = branchChangeType === 'deleted'
-    // The two `LifecycleService` reads below (`inferChangeAction` here,
-    // `getRevisionScheme` for `targetRevision`) stay on the pool, on purpose.
-    // Both resolve through `ItemTypeRegistry.getLifecycleForType`, which
-    // memoises per item type for the life of the process and is invalidated
-    // by every path that can change a definition — so they touch a connection
-    // only on a cold cache, at most once per item type per process. Neither
-    // runs on the delete path at all (a 'deleted' branch row short-circuits
-    // to 'obsolete' and leaves `targetRevision` undefined), and the create
-    // path's entry already warms the same cache entry via
-    // `getInitialStateId` before its transaction opens. Threading `tx` down
-    // instead would feed a process-wide cache from an uncommitted read: a
-    // transaction that later rolls back could leave a value nothing ever
-    // committed cached for every subsequent caller. Closing the cold-cache
-    // window belongs in a startup warm of the lifecycle cache, not here.
     const changeAction = isNewOnBranch
       ? 'release'
       : isDeletedOnBranch
         ? 'obsolete'
-        : await this.inferChangeAction(item.itemType, item.state)
+        : await this.inferChangeAction(item.itemType, item.state, tx)
     if (!changeAction) return
 
     // The revision the merge will assign, so the affected-items list predicts
     // what release does rather than leaving it blank.
     const targetRevision = isNewOnBranch
       ? RevisionService.getInitialRevision(
-          await LifecycleService.getRevisionScheme(item.itemType),
+          await LifecycleService.getRevisionScheme(item.itemType, tx),
         )
       : undefined
 

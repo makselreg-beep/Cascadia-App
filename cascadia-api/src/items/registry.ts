@@ -3,6 +3,7 @@
 
 import { resolveLifecycleType } from '@cascadia/commons/lifecycles/normalize'
 import { isItemTypeEnabled } from '../modules/enablement'
+import type { TransactionClient } from '../db'
 import type { ItemTypeConfig } from '@cascadia/commons/items/types/base'
 import type { RuntimeItemTypeConfig } from './types/runtime-config'
 import type { LifecycleDefinition } from '@cascadia/commons/lifecycles/types'
@@ -384,7 +385,22 @@ class ItemTypeRegistry {
    */
   static async getAssignedDefinitionForType(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<LifecycleDefinition | undefined> {
+    if (tx) {
+      // Transactional reads must neither consume nor populate the shared cache.
+      const codeConfig = this.codeDefinitions.get(itemType)
+      if (!codeConfig) return undefined
+      const configs = await getConfigService()
+      const runtime = await configs.getConfig(itemType, tx)
+      const lifecycleId = this.mergeConfigs(
+        codeConfig,
+        runtime?.isActive ? runtime.config : undefined,
+      ).lifecycleDefinitionId
+      if (!lifecycleId) return undefined
+      const definitions = await getLifecycleDefinitionService()
+      return (await definitions.getById(lifecycleId, tx)) ?? undefined
+    }
     // Before the memo, not after it: a type already memoized would otherwise
     // never notice that the interval had passed, and nothing would ever
     // refresh.
@@ -420,8 +436,9 @@ class ItemTypeRegistry {
    */
   static async getLifecycleForType(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<LifecycleDefinition | undefined> {
-    const definition = await this.getAssignedDefinitionForType(itemType)
+    const definition = await this.getAssignedDefinitionForType(itemType, tx)
     return definition && resolveLifecycleType(definition) !== 'Driving'
       ? definition
       : undefined

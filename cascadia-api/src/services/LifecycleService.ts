@@ -23,6 +23,7 @@ import { lifecycleDefinitions } from '../db/schema/lifecycles'
 import { ItemTypeRegistry } from '../items/registry'
 import { InternalError, ValidationError } from '../errors'
 import { RevisionService } from './RevisionService'
+import type { TransactionClient } from '../db'
 import type {
   ActionValidationResult,
   ChangeAction,
@@ -100,8 +101,9 @@ export class LifecycleService {
    */
   static async getLifecycleForItemType(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<ResolvedLifecycle | null> {
-    const lifecycle = await ItemTypeRegistry.getLifecycleForType(itemType)
+    const lifecycle = await ItemTypeRegistry.getLifecycleForType(itemType, tx)
 
     if (!lifecycle) {
       return null
@@ -136,8 +138,9 @@ export class LifecycleService {
    */
   static async getRevisionScheme(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<RevisionScheme | undefined> {
-    const lifecycle = await this.getLifecycleForItemType(itemType)
+    const lifecycle = await this.getLifecycleForItemType(itemType, tx)
     return lifecycle?.revisionScheme
   }
 
@@ -249,10 +252,11 @@ export class LifecycleService {
   static async getValidActions(
     itemType: string,
     currentState: string,
+    tx?: TransactionClient,
   ): Promise<Array<ChangeAction>> {
     const validActions: Array<ChangeAction> = []
 
-    const lifecycle = await this.getLifecycleForItemType(itemType)
+    const lifecycle = await this.getLifecycleForItemType(itemType, tx)
     if (!lifecycle) {
       return validActions
     }
@@ -406,21 +410,23 @@ export class LifecycleService {
    */
   static async resolveActionStates(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<ResolvedActionStates> {
-    const releaseState = await this.getTargetState(itemType, 'release')
+    const lifecycle = await this.getLifecycleForItemType(itemType, tx)
+    const { release, obsolete, revise } = lifecycle?.changeActionMappings ?? {}
+    const releaseState = release?.toState ?? null
 
     return {
       releaseState,
-      obsoleteState: await this.getTargetState(itemType, 'obsolete'),
+      obsoleteState: obsolete?.toState ?? null,
       // A branch merge of a modified item IS a revise, so it follows the revise
       // mapping: the new version enters newVersionState and the version it
       // replaces becomes oldVersionState. Stamping the release state here
       // instead left every superseded row still reading 'Released',
       // distinguishable only by isCurrent.
-      reviseState:
-        (await this.getTargetState(itemType, 'revise')) ?? releaseState,
-      supersededState: await this.getOldVersionState(itemType),
-      revisionScheme: await this.getRevisionScheme(itemType),
+      reviseState: revise?.newVersionState ?? releaseState,
+      supersededState: revise?.oldVersionState ?? null,
+      revisionScheme: lifecycle?.revisionScheme,
     }
   }
 
@@ -454,8 +460,9 @@ export class LifecycleService {
    */
   static async getReleasedFamilyStates(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<Array<string>> {
-    const states = await this.resolveActionStates(itemType)
+    const states = await this.resolveActionStates(itemType, tx)
     return [
       ...new Set(
         [
@@ -472,9 +479,10 @@ export class LifecycleService {
   static async isReleasedFamilyState(
     itemType: string,
     state: string | null | undefined,
+    tx?: TransactionClient,
   ): Promise<boolean> {
     if (state == null) return false
-    return (await this.getReleasedFamilyStates(itemType)).includes(state)
+    return (await this.getReleasedFamilyStates(itemType, tx)).includes(state)
   }
 
   /** Whether `state` is the lifecycle's initial state (the isInitial flag). */
@@ -596,8 +604,9 @@ export class LifecycleService {
    */
   private static async getGoverningStates(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<Array<{ id: string; isInitial?: boolean }> | undefined> {
-    return (await ItemTypeRegistry.getAssignedDefinitionForType(itemType))
+    return (await ItemTypeRegistry.getAssignedDefinitionForType(itemType, tx))
       ?.states
   }
 
@@ -669,8 +678,11 @@ export class LifecycleService {
     }
   }
 
-  static async getInitialStateId(itemType: string): Promise<string> {
-    const states = await this.getGoverningStates(itemType)
+  static async getInitialStateId(
+    itemType: string,
+    tx?: TransactionClient,
+  ): Promise<string> {
+    const states = await this.getGoverningStates(itemType, tx)
     const initialState = states?.find((s) => s.isInitial)
     if (!initialState) {
       throw new InternalError(
@@ -849,9 +861,12 @@ export class LifecycleService {
    */
   static async getLifecycleType(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<LifecycleType | null> {
-    const definition =
-      await ItemTypeRegistry.getAssignedDefinitionForType(itemType)
+    const definition = await ItemTypeRegistry.getAssignedDefinitionForType(
+      itemType,
+      tx,
+    )
     return definition ? resolveLifecycleType(definition) : null
   }
 

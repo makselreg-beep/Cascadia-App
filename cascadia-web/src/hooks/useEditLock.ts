@@ -24,6 +24,15 @@ export function rememberItemCheckout(
 export function rememberedItemCheckout(itemId: string, branchId: string) {
   return sessionStorage.getItem(itemCheckoutKey(itemId, branchId)) ?? undefined
 }
+
+export function forgetItemCheckout(
+  itemId: string,
+  branchId: string,
+  generation: string,
+) {
+  const key = itemCheckoutKey(itemId, branchId)
+  if (sessionStorage.getItem(key) === generation) sessionStorage.removeItem(key)
+}
 export interface EditLockStatus {
   isCheckedOut: boolean
   checkedOutBy?: { id: string; name: string | null; email: string }
@@ -123,6 +132,7 @@ export function useEditLock({
   const {
     data: checkoutStatus,
     isError,
+    isPending,
     refetch,
   } = useQuery({
     ...itemCheckoutQuery(itemId ?? '', lockBranchId ?? ''),
@@ -136,6 +146,19 @@ export function useEditLock({
       const result = await refetch()
       return result.isError ? null : (result.data ?? null)
     }, [itemId, lockBranchId, refetch])
+
+  /** Capture a generation from an explicit, successful acquire response. */
+  const captureConfirmedCheckout = useCallback(
+    (confirmedItemId: string, branchId: string, generation: string | null) => {
+      rememberItemCheckout(confirmedItemId, branchId, generation)
+      if (
+        captured.current?.key === itemCheckoutKey(confirmedItemId, branchId)
+      ) {
+        captured.current.generation = generation ?? undefined
+      }
+    },
+    [],
+  )
 
   /** Acquire the edit lock (the Edit button). Throws if held by another user. */
   const acquire = useCallback(async () => {
@@ -153,15 +176,11 @@ export function useEditLock({
       method: 'POST',
       body: JSON.stringify({ branchId: lockBranchId }),
     })
-    rememberItemCheckout(
+    captureConfirmedCheckout(
       itemId,
       lockBranchId,
       result.branchItem.checkoutGeneration,
     )
-    captured.current = {
-      key: itemCheckoutKey(itemId, lockBranchId),
-      generation: result.branchItem.checkoutGeneration ?? undefined,
-    }
     if (result.branchItem.currentItemId)
       rememberItemCheckout(
         result.branchItem.currentItemId,
@@ -169,7 +188,8 @@ export function useEditLock({
         result.branchItem.checkoutGeneration,
       )
     await refreshStatus()
-  }, [itemId, lockBranchId, refreshStatus])
+    return result.branchItem
+  }, [itemId, lockBranchId, captureConfirmedCheckout, refreshStatus])
 
   const getGeneration = useCallback(
     () =>
@@ -195,7 +215,7 @@ export function useEditLock({
         captured.current?.key === releasedKey &&
         captured.current.generation === generation
       ) {
-        captured.current = null
+        captured.current.generation = undefined
       }
     } finally {
       await refreshStatus()
@@ -221,7 +241,7 @@ export function useEditLock({
         captured.current?.key === releasedKey &&
         captured.current.generation === generation
       ) {
-        captured.current = null
+        captured.current.generation = undefined
       }
     } finally {
       await refreshStatus()
@@ -245,6 +265,7 @@ export function useEditLock({
     lockBranchId,
     /** Whether a direct lock can be taken in this context */
     canLock: !!(itemId && lockBranchId),
+    isLoadingCheckout: Boolean(key && isPending),
     /** Whether main is protected for this item's type (server's answer) */
     isMainProtected: editContext?.isMainProtected ?? false,
     status,
@@ -252,6 +273,7 @@ export function useEditLock({
     lockedByOther,
     lockHolderLabel,
     acquire,
+    captureConfirmedCheckout,
     checkin,
     cancel,
     refreshStatus,

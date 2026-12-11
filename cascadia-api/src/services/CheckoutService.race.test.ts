@@ -31,6 +31,7 @@ import type { TestUser } from '@/__tests__/fixtures/users'
 import type { Part } from '@cascadia/commons/items/types/part'
 import { ConcurrentTestDatabase } from '@/__tests__/helpers/concurrent-db'
 import { insertTestUserWithRole } from '@/__tests__/fixtures/users'
+import { seedStandardPartLifecycle } from '@/__tests__/fixtures/lifecycles'
 import { CheckoutService } from '@/services/CheckoutService'
 import { BranchService } from '@/services/BranchService'
 import { ItemService } from '@/items/services/ItemService'
@@ -45,8 +46,15 @@ import {
   branchItems,
   changeOrderAffectedItems,
   changeOrderDesigns,
+  commits,
+  domainEvents,
+  itemRelationships,
+  itemVersions,
+  items,
+  parts,
 } from '@/db/schema'
 import { ChangeOrderService } from '@/items/services/ChangeOrderService'
+import { ITEM_CHECKED_OUT } from '@/events'
 
 // Import to register item types
 import '@/items/registerItemTypes.server'
@@ -97,7 +105,12 @@ describe('CheckoutService.checkout — concurrent acquisition', () => {
       contenders.push(extra)
     }
 
-    return { branchId: branch.id, itemMasterId: part.masterId!, contenders }
+    return {
+      branchId: branch.id,
+      itemMasterId: part.masterId!,
+      baseItemId: part.id,
+      contenders,
+    }
   }
 
   async function rowsFor(branchId: string, itemMasterId: string) {
@@ -111,6 +124,55 @@ describe('CheckoutService.checkout — concurrent acquisition', () => {
         ),
       )
   }
+
+  it('rolls back the new checkout and its event with the caller transaction', async () => {
+    const { branchId, itemMasterId, baseItemId, contenders } =
+      await contendedItem()
+    const userId = contenders[0]!.id
+    const scope = { branchId, itemMasterId }
+    const rollback = new Error('rollback the caller transaction')
+    await expect(
+      concurrent.db.transaction(async (tx) => {
+        const first = await CheckoutService.acquireCheckoutInTx(
+          tx,
+          scope,
+          userId,
+          baseItemId,
+        )
+        expect(first.status).toBe('acquired')
+        expect(first.row.checkoutGeneration).toMatch(/^[1-9][0-9]*$/)
+        const repeat = await CheckoutService.acquireCheckoutInTx(
+          tx,
+          scope,
+          userId,
+        )
+        expect(repeat).toEqual({ status: 'alreadyHeld', row: first.row })
+        const events = await tx
+          .select()
+          .from(domainEvents)
+          .where(
+            and(
+              eq(domainEvents.type, ITEM_CHECKED_OUT.type),
+              eq(domainEvents.subjectMasterId, itemMasterId),
+            ),
+          )
+        expect(events).toHaveLength(1)
+        throw rollback
+      }),
+    ).rejects.toBe(rollback)
+    expect(await rowsFor(branchId, itemMasterId)).toEqual([])
+    expect(
+      await concurrent.db
+        .select()
+        .from(domainEvents)
+        .where(
+          and(
+            eq(domainEvents.type, ITEM_CHECKED_OUT.type),
+            eq(domainEvents.subjectMasterId, itemMasterId),
+          ),
+        ),
+    ).toEqual([])
+  })
 
   it('returns an old release receipt without evicting a later checkout by the same user', async () => {
     const { branchId, itemMasterId, contenders } = await contendedItem()
@@ -567,7 +629,7 @@ describe('ChangeOrderService — concurrent affected-item registration', () => {
   })
 
   /** An ECO with a branch, an item in its design, and nothing in scope yet. */
-  async function unscopedOnChangeOrder(label: string) {
+  async function unscopedOnChangeOrder(label: string, released = false) {
     const { user, designId } = await concurrent.seedScope(label)
 
     const part = await ItemService.create<Part>(
@@ -578,8 +640,10 @@ describe('ChangeOrderService — concurrent affected-item registration', () => {
         revision: 'A',
         name: 'Contended Scope Part',
         partType: 'Manufacture',
+        ...(released ? { state: 'Released' } : {}),
       },
       user.id,
+      { bypassBranchProtection: released },
     )
 
     const changeOrder = await ChangeOrderService.create(
@@ -624,6 +688,136 @@ describe('ChangeOrderService — concurrent affected-item registration', () => {
         ),
       )
   }
+
+  it('rolls back the working copy, copied rows, ECO scope and commit together', async () => {
+    await seedStandardPartLifecycle(concurrent.db)
+    const { branchId, changeOrderId, itemId, itemMasterId, adder } =
+      await unscopedOnChangeOrder('working-copy-rollback', true)
+    const [source] = await concurrent.db
+      .select()
+      .from(items)
+      .where(eq(items.id, itemId))
+    if (!source) throw new Error('released source missing')
+    const target = await ItemService.create<Part>(
+      'Part',
+      {
+        itemType: 'Part',
+        designId: source.designId!,
+        revision: 'A',
+        name: 'BOM target',
+        partType: 'Purchase',
+      },
+      adder.id,
+      { bypassBranchProtection: true },
+    )
+    await concurrent.db.insert(itemRelationships).values({
+      sourceId: source.id,
+      targetId: target.id!,
+      relationshipType: 'BOM',
+      quantity: '3',
+      createdBy: adder.id,
+    })
+    const initial = await BranchService.getById(branchId)
+    const rollback = new Error('rollback working copy')
+
+    await expect(
+      concurrent.db.transaction(async (tx) => {
+        const deferred = new Set<string>()
+        await CheckoutService.ensureRevisionWorkingCopyInTx(
+          tx,
+          source,
+          branchId,
+          adder.id,
+          deferred,
+        )
+        await CheckoutService.ensureRevisionWorkingCopyInTx(
+          tx,
+          source,
+          branchId,
+          adder.id,
+          deferred,
+        )
+        const [tracking] = await tx
+          .select()
+          .from(branchItems)
+          .where(eq(branchItems.branchId, branchId))
+        expect(tracking).toMatchObject({
+          itemMasterId,
+          baseItemId: source.id,
+          changeType: 'modified',
+        })
+        const copyId = tracking?.currentItemId
+        if (!copyId) throw new Error('working copy missing')
+        expect(deferred).toEqual(new Set([source.id, copyId]))
+        expect(
+          await tx.select().from(parts).where(eq(parts.itemId, copyId)),
+        ).toHaveLength(1)
+        expect(
+          await tx
+            .select()
+            .from(itemRelationships)
+            .where(eq(itemRelationships.sourceId, copyId)),
+        ).toMatchObject([{ targetId: target.id, quantity: '3.000' }])
+        expect(
+          await tx
+            .select()
+            .from(itemVersions)
+            .where(eq(itemVersions.itemId, copyId)),
+        ).toHaveLength(1)
+        expect(
+          await tx
+            .select()
+            .from(changeOrderAffectedItems)
+            .where(eq(changeOrderAffectedItems.changeOrderId, changeOrderId)),
+        ).toMatchObject([
+          { affectedItemMasterId: itemMasterId, changeAction: 'revise' },
+        ])
+        throw rollback
+      }),
+    ).rejects.toBe(rollback)
+
+    expect(
+      await concurrent.db
+        .select()
+        .from(items)
+        .where(eq(items.masterId, itemMasterId)),
+    ).toEqual([source])
+    expect(
+      await concurrent.db
+        .select()
+        .from(branchItems)
+        .where(eq(branchItems.branchId, branchId)),
+    ).toEqual([])
+    expect(await scopeRowsFor(changeOrderId, itemMasterId)).toEqual([])
+    expect((await BranchService.getById(branchId))?.headCommitId).toBe(
+      initial?.headCommitId,
+    )
+    const branchCommits = await concurrent.db
+      .select()
+      .from(commits)
+      .where(eq(commits.branchId, branchId))
+    expect(
+      branchCommits.every(
+        (commit) => !commit.message.startsWith('Started revision'),
+      ),
+    ).toBe(true)
+
+    await CheckoutService.ensureRevisionWorkingCopy(source, branchId, adder.id)
+    await CheckoutService.ensureRevisionWorkingCopy(source, branchId, adder.id)
+    const checkout = await CheckoutService.checkout(
+      { branchId, itemMasterId },
+      adder.id,
+    )
+    expect(checkout.checkedOutBy).toBe(adder.id)
+    expect(checkout.currentItemId).not.toBe(source.id)
+    expect(
+      await concurrent.db
+        .select()
+        .from(items)
+        .where(eq(items.masterId, itemMasterId)),
+    ).toHaveLength(2)
+    expect(await scopeRowsFor(changeOrderId, itemMasterId)).toHaveLength(1)
+  })
 
   /**
    * What a loser is allowed to be. `AppError` is the whole claim: a driver

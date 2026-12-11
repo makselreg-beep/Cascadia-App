@@ -22,7 +22,7 @@ This file is the repository entry point for Codex and other coding agents.
 - Never print, commit, or copy secrets from `.env`, backups, credentials, tokens, or local overrides. Record variable names, not values.
 - Never run destructive database commands (`db:drop`, `db:reset`, `db:reset:seed`, `db:push --force`, volume deletion, or equivalent) without explaining the exact target and obtaining explicit approval.
 - Follow the repository's migration policy. For a fresh install, use the documented migration path; do not silently substitute schema push for migrations.
-- Before running tests, inspect their configured database target and cleanup behavior. The project owner has stated that the current PLM database is empty and prefers using the existing database rather than creating a second one. Do not create another database by default; do not point destructive tests at a database until the exact effects are understood.
+- Treat the existing `cascadia` database as user data. Inspect test bootstrap and cleanup, use an approved isolated target for tests that write or clean data, and obtain explicit consent before moving or modifying existing user Parts, BOM, or CAD files.
 - Make changes in a focused branch and commit with a descriptive message. Do not merge a PR or change its base without explicit approval.
 - When a check fails, report the actual failing command and cause. Do not say later commands ran if shell chaining stopped before them.
 
@@ -42,6 +42,7 @@ This file is the repository entry point for Codex and other coding agents.
 ## Required handover update
 
 At the end of a meaningful work session, update the relevant files under `docs/project/`:
+
 - `PROJECT_STATE.md`: current branch, HEAD, PR, verified status.
 - `DEVELOPMENT_LOG.md`: changes, commits, commands and outcomes.
 - `TODO.md`: completed items and next actionable tasks.

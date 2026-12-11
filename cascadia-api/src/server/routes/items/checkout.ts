@@ -6,12 +6,19 @@ import { z } from 'zod'
 import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { tagged } from '../../adapter'
 import type { items } from '@/db/schema'
-import { NotFoundError, ValidationError } from '@/errors'
+import {
+  ErrorCode,
+  NotFoundError,
+  ResourceLockedError,
+  ValidationError,
+} from '@/errors'
 import { ItemService } from '@/items/services/ItemService'
 import { canEditOnMain } from '@/items/branch-protection'
 import { BranchService } from '@/services/BranchService'
 import { CheckoutService } from '@/services/CheckoutService'
+import { BomCheckoutService } from '@/services/BomCheckoutService'
 import { apiHandler, created, jsonResponse } from '@/api/handler'
+import { errorResponseSchema } from '@/api/openapi-helpers'
 import { requireBranchAccess, requireItemAccess } from '@/auth/access'
 import {
   batchCheckinRequestSchema,
@@ -26,6 +33,44 @@ const app = new Hono()
 const checkoutBranchBodySchema = z.object({
   checkoutGeneration: checkoutGenerationSchema.optional(),
   branchId: z.string().uuid(),
+})
+
+const assemblyCheckoutBodySchema = z.object({
+  rootItemId: z.string().uuid(),
+  branchId: z.string().uuid(),
+})
+
+const assemblyItemSchema = z.strictObject({
+  itemId: z.string().uuid(),
+  masterId: z.string().uuid(),
+  branchId: z.string().uuid(),
+})
+
+const assemblyCheckoutResponseSchema = z.object({
+  checkouts: z.array(
+    z.discriminatedUnion('status', [
+      assemblyItemSchema.extend({
+        status: z.literal('acquired'),
+        checkoutGeneration: checkoutGenerationSchema,
+      }),
+      assemblyItemSchema.extend({ status: z.literal('alreadyHeld') }),
+    ]),
+  ),
+  libraryComponents: z.array(assemblyItemSchema),
+})
+
+const assemblyCheckoutLockedSchema = errorResponseSchema.extend({
+  error: errorResponseSchema.shape.error.extend({
+    code: z.literal(ErrorCode.RESOURCE_LOCKED),
+    component: z
+      .object({
+        masterId: z.string().uuid(),
+        branchId: z.string().uuid().optional(),
+        itemId: z.string().uuid().optional(),
+        itemNumber: z.string().optional(),
+      })
+      .optional(),
+  }),
 })
 
 interface BatchCheckinResult {
@@ -135,6 +180,125 @@ app.post(
 
       return jsonResponse(result, status)
     }),
+  ),
+)
+
+app.post(
+  '/checkout-assembly',
+  adapt(
+    apiHandler(
+      {
+        body: assemblyCheckoutBodySchema,
+        permission: ['parts', 'update'],
+        openapi: {
+          operationId: 'checkoutAssembly',
+          summary: 'Check out an assembly and its BOM components',
+          description:
+            'Applies all checkouts atomically. Library components are listed separately. ' +
+            'The response includes a generation only for a newly acquired checkout.',
+          responses: {
+            200: { schema: assemblyCheckoutResponseSchema },
+            409: {
+              error: true,
+              schema: errorResponseSchema,
+              description:
+                'A concurrent change prevented atomic checkout. Retry the request.',
+            },
+            423: {
+              error: true,
+              schema: assemblyCheckoutLockedSchema,
+              description:
+                'A component could not be checked out. The assembly is unchanged.',
+            },
+          },
+        },
+      },
+      async ({ body, user, requestId }) => {
+        const { rootItemId, branchId } = body
+        await requireItemAccess(user.id, rootItemId)
+        await requireBranchAccess(user.id, branchId)
+
+        try {
+          const { plan, checkouts } = await BomCheckoutService.checkoutAssembly(
+            rootItemId,
+            branchId,
+            user.id,
+          )
+          const libraryComponents: Array<z.infer<typeof assemblyItemSchema>> =
+            []
+          const seen = new Set<string>()
+          const pending = [plan.root]
+          for (const {
+            itemId,
+            masterId,
+            branchId: itemBranch,
+            designType,
+            children,
+          } of pending) {
+            const key = `${itemBranch}:${masterId}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            if (designType === 'Library') {
+              libraryComponents.push({ itemId, masterId, branchId: itemBranch })
+            }
+            for (const child of children) pending.push(child)
+          }
+          return jsonResponse({
+            checkouts: checkouts.map((checkout) => {
+              const {
+                itemId,
+                masterId,
+                branchId: itemBranch,
+                status,
+              } = checkout
+              const item = { itemId, masterId, branchId: itemBranch }
+              return status === 'acquired'
+                ? {
+                    ...item,
+                    status,
+                    checkoutGeneration: checkout.checkoutGeneration,
+                  }
+                : { ...item, status }
+            }),
+            libraryComponents,
+          } satisfies z.infer<typeof assemblyCheckoutResponseSchema>)
+        } catch (error) {
+          if (!(error instanceof ResourceLockedError)) throw error
+          const {
+            itemMasterId,
+            branchId: componentBranch,
+            itemId,
+            itemNumber,
+          } = error.context
+          const master = z.string().uuid().safeParse(itemMasterId)
+          const componentBranchId = z.string().uuid().safeParse(componentBranch)
+          const componentItemId = z.string().uuid().safeParse(itemId)
+          const number = typeof itemNumber === 'string' ? itemNumber : undefined
+          const label = number ?? master.data
+          return Response.json(
+            {
+              error: {
+                code: ErrorCode.RESOURCE_LOCKED,
+                message: label
+                  ? `Component ${label} could not be checked out because it is locked.`
+                  : 'A component could not be checked out because it is locked.',
+                requestId,
+                timestamp: new Date().toISOString(),
+                component: master.success
+                  ? {
+                      masterId: master.data,
+                      branchId: componentBranchId.data,
+                      itemId: componentItemId.data,
+                      itemNumber: number,
+                    }
+                  : undefined,
+              },
+            } satisfies z.infer<typeof assemblyCheckoutLockedSchema>,
+            { status: 423 },
+          )
+        }
+      },
+    ),
   ),
 )
 

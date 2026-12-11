@@ -748,8 +748,12 @@ export class ProgramService {
   /**
    * Get a specific member
    */
-  static async getMember(programId: string, userId: string) {
-    const result = await db
+  static async getMember(
+    programId: string,
+    userId: string,
+    tx?: TransactionClient,
+  ) {
+    const result = await (tx ?? db)
       .select()
       .from(programMembers)
       .where(
@@ -798,8 +802,9 @@ export class ProgramService {
   static async canUserAccess(
     userId: string,
     programId: string,
+    tx?: TransactionClient,
   ): Promise<boolean> {
-    const member = await this.getMember(programId, userId)
+    const member = await this.getMember(programId, userId, tx)
     return member !== null
   }
 

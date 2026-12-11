@@ -191,14 +191,16 @@ export class LifecycleInstanceService {
    */
   static async getInstanceByItemId(
     itemId: string,
+    tx?: TransactionClient,
   ): Promise<LifecycleInstance | null> {
-    const instanceResults = await db
+    const query = (tx ?? db)
       .select()
       .from(lifecycleInstances)
       .where(eq(lifecycleInstances.itemId, itemId))
       .orderBy(desc(lifecycleInstances.startedAt))
       .limit(1)
 
+    const instanceResults = await (tx ? query.for('update') : query)
     const result = instanceResults[0]
     if (!result) return null
     return {

@@ -10,6 +10,7 @@ import { notDeleted } from '../db/filters'
 import { ConflictError, ValidationError } from '../errors'
 import { ItemTypeRegistry } from '../items/registry'
 import { LifecycleDefinitionService } from '../lifecycles/LifecycleDefinitionService'
+import type { TransactionClient } from '../db'
 import type { RuntimeItemTypeConfig } from '../db/schema'
 
 const lifecyclesByChangeTypeSchema = z
@@ -111,8 +112,9 @@ export class ConfigService {
    */
   static async getConfig(
     itemType: string,
+    tx?: TransactionClient,
   ): Promise<ItemTypeConfigRecord | null> {
-    const result = await db
+    const result = await (tx ?? db)
       .select()
       .from(itemTypeConfigs)
       .where(eq(itemTypeConfigs.itemType, itemType))

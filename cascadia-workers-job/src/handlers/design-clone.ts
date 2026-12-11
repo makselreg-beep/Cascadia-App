@@ -5,6 +5,7 @@ import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { referenceDesignatorKey } from '@cascadia/commons/types/bom'
 import { optionConditionKey } from '@cascadia/commons/types/variants'
 import { db } from '@cascadia/api/db'
+import { lockBomParents } from '@cascadia/api/services/bom-lock'
 import { takeFirst } from '@cascadia/api/db/take-first'
 import { itemRelationships, items } from '@cascadia/api/db/schema/items'
 import { vaultFiles } from '@cascadia/api/db/schema/vault'
@@ -450,50 +451,35 @@ export const cloneDesignHandler: JobHandler<
             continue
           }
 
-          if (newSourceId && newTargetId) {
-            // Both ends are in our set - remap to new usage IDs
-            await db.insert(itemRelationships).values({
-              sourceId: newSourceId,
-              targetId: newTargetId,
-              relationshipType: rel.relationshipType,
-              quantity: rel.quantity,
-              findNumber: rel.findNumber,
-              referenceDesignator: rel.referenceDesignator,
-              metadata: rel.metadata,
-              option: rel.option,
-              targetMakeCode: rel.targetMakeCode,
-              isComposite: rel.isComposite,
-              isDirected: rel.isDirected,
-              multiplicityLower: rel.multiplicityLower,
-              multiplicityUpper: rel.multiplicityUpper,
-              usageAttributes: rel.usageAttributes,
-              createdBy: userId,
-              modifiedBy: userId,
-            })
-            relationshipsCopied++
-          } else if (newSourceId && !targetMasterId) {
-            // Target is outside our item set (e.g., library item from another design)
-            // Preserve the relationship pointing to the original external item
-            await db.insert(itemRelationships).values({
-              sourceId: newSourceId,
-              targetId: rel.targetId, // Original external item
-              relationshipType: rel.relationshipType,
-              quantity: rel.quantity,
-              findNumber: rel.findNumber,
-              referenceDesignator: rel.referenceDesignator,
-              metadata: rel.metadata,
-              option: rel.option,
-              targetMakeCode: rel.targetMakeCode,
-              isComposite: rel.isComposite,
-              isDirected: rel.isDirected,
-              multiplicityLower: rel.multiplicityLower,
-              multiplicityUpper: rel.multiplicityUpper,
-              usageAttributes: rel.usageAttributes,
-              createdBy: userId,
-              modifiedBy: userId,
-            })
-            relationshipsCopied++
+          const resolvedTargetId = newTargetId ?? rel.targetId
+          if (!newSourceId) continue
+          const values = {
+            sourceId: newSourceId,
+            targetId: resolvedTargetId,
+            relationshipType: rel.relationshipType,
+            quantity: rel.quantity,
+            findNumber: rel.findNumber,
+            referenceDesignator: rel.referenceDesignator,
+            metadata: rel.metadata,
+            option: rel.option,
+            targetMakeCode: rel.targetMakeCode,
+            isComposite: rel.isComposite,
+            isDirected: rel.isDirected,
+            multiplicityLower: rel.multiplicityLower,
+            multiplicityUpper: rel.multiplicityUpper,
+            usageAttributes: rel.usageAttributes,
+            createdBy: userId,
+            modifiedBy: userId,
           }
+          if (rel.relationshipType === 'BOM') {
+            await db.transaction(async (tx) => {
+              await lockBomParents(tx, [newSourceId])
+              await tx.insert(itemRelationships).values(values)
+            })
+          } else {
+            await db.insert(itemRelationships).values(values)
+          }
+          relationshipsCopied++
         }
 
         await context.log.info(

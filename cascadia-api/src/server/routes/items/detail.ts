@@ -27,14 +27,20 @@ import { getTypeHandler } from '@/items/type-handlers'
 import { ItemRelationshipService } from '@/items/services/ItemRelationshipService'
 import { ImpactAssessmentService } from '@/items/services/ImpactAssessmentService'
 import { isSuspectable, suspectFields } from '@/items/trace-affirmation'
-import { BranchService } from '@/services/BranchService'
+import { CommitService } from '@/services/CommitService'
+import { DesignService } from '@/services/DesignService'
 import { VersionResolver } from '@/services/VersionResolver'
 import {
   ImpactAnalysisService,
   impactAnalysisRequestSchema,
 } from '@/services/ImpactAnalysisService'
 import { apiHandler, created } from '@/api/handler'
-import { requireItemAccess, requireItemsAccess } from '@/auth/access'
+import {
+  requireBranchAccess,
+  requireDesignAccess,
+  requireItemAccess,
+  requireItemsAccess,
+} from '@/auth/access'
 import {
   calculateLockDuration,
   createLockedStatus,
@@ -191,8 +197,14 @@ app.get(
       // Build version context (if not already set by released=true above)
       if (!context) {
         if (commitId) {
+          const commit = await CommitService.getById(commitId)
+          if (!commit) throw new NotFoundError('Commit', commitId)
+          await requireDesignAccess(user.id, commit.designId)
           context = { type: 'commit', commitId }
         } else if (tagId) {
+          const tag = await DesignService.getTag(tagId)
+          if (!tag) throw new NotFoundError('Tag', tagId)
+          await requireDesignAccess(user.id, tag.designId)
           context = { type: 'tag', tagId }
         } else if (branchId) {
           context = { type: 'branch', branchId }
@@ -363,34 +375,35 @@ app.get(
         return { history: [] }
       }
 
-      // Resolve the version context to a commit ID
+      // An explicit history context belongs to its commit/branch's Design.
+      let historyDesignId = item.designId
       let untilCommitId: string | undefined
       if (commitId) {
-        untilCommitId = commitId
+        const commit = await CommitService.getById(commitId)
+        if (!commit) throw new NotFoundError('Commit', commitId)
+        historyDesignId = commit.designId
+        untilCommitId = commit.id
       } else if (tagId) {
-        // Get the commit ID from the tag
-        const { tags } = await import('@/db/schema')
-        const [tag] = await db
-          .select({ commitId: tags.commitId })
-          .from(tags)
-          .where(eq(tags.id, tagId))
+        const tag = await DesignService.getTag(tagId)
         if (!tag) throw new NotFoundError('Tag', tagId)
+        historyDesignId = tag.designId
         untilCommitId = tag.commitId
       } else if (branchId) {
-        // Get the head commit ID from the branch
-        const branch = await BranchService.getById(branchId)
-        if (branch?.headCommitId) {
-          untilCommitId = branch.headCommitId
-        }
+        const { branch } = await requireBranchAccess(user.id, branchId)
+        historyDesignId = branch.designId
+        untilCommitId = branch.headCommitId ?? undefined
+      }
+      if (historyDesignId !== item.designId) {
+        await requireDesignAccess(user.id, historyDesignId)
       }
 
       // designId and masterId are guaranteed to be non-null at this point (checked above)
       const history = await ItemService.getHistory(
         item.masterId,
-        item.designId,
+        historyDesignId,
         {
           untilCommitId,
-          branchId: branchId || undefined,
+          branchId: !commitId && !tagId ? branchId || undefined : undefined,
         },
       )
 

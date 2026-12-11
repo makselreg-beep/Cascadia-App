@@ -51,6 +51,7 @@ import {
 } from '@/api/scope-graph'
 import { serviceLogger } from '@/logging/logger'
 import { db } from '@/db'
+import { lockBomParents } from '@/services/bom-lock'
 import { RELATIONSHIP_ADDED, RELATIONSHIP_REMOVED } from '@/events'
 import { publishStructureEdges } from '@/items/structure-events'
 import { withholdUnreadableNodes } from '@/items/design-structure-visibility'
@@ -200,7 +201,7 @@ async function requireBomLineOfDesign(
   relationshipId: string,
 ) {
   const line = await db
-    .select({ id: itemRelationships.id })
+    .select({ sourceId: itemRelationships.sourceId })
     .from(itemRelationships)
     .innerJoin(items, eq(itemRelationships.sourceId, items.id))
     .where(
@@ -213,6 +214,7 @@ async function requireBomLineOfDesign(
     .limit(1)
     .then((r) => r.at(0))
   if (!line) throw new NotFoundError('ItemRelationship', relationshipId)
+  return line.sourceId
 }
 
 /**
@@ -1065,9 +1067,9 @@ app.post(
           }),
         )
 
-        if (parentBomRelationshipId) {
-          await requireBomLineOfDesign(designId, parentBomRelationshipId)
-        }
+        const parentBomSourceId = parentBomRelationshipId
+          ? await requireBomLineOfDesign(designId, parentBomRelationshipId)
+          : null
 
         if (reference) {
           await CrossDesignReferenceService.pullInReference(
@@ -1139,9 +1141,13 @@ app.post(
           let relationshipsCreated = 0
           const copiedEdges: Array<typeof itemRelationships.$inferSelect> = []
           const chainItemIdSet = new Set(chainItemIds)
+          await lockBomParents(tx, [
+            ...usageCopyMap.values(),
+            ...(parentBomSourceId ? [parentBomSourceId] : []),
+          ])
 
           // Find all BOM relationships between chain items (handles any topology: linear, star, etc.)
-          const intraChainRels = await db
+          const intraChainRels = await tx
             .select()
             .from(itemRelationships)
             .where(
@@ -1187,7 +1193,7 @@ app.post(
           for (const chainItemId of chainItemIds) {
             const usageId = usageCopyMap.get(chainItemId)!
 
-            const allChildRels = await db
+            const allChildRels = await tx
               .select()
               .from(itemRelationships)
               .where(
@@ -1237,6 +1243,12 @@ app.post(
                 .select()
                 .from(itemRelationships)
                 .where(eq(itemRelationships.id, parentBomRelationshipId))
+              if (!before) {
+                throw new NotFoundError(
+                  'ItemRelationship',
+                  parentBomRelationshipId,
+                )
+              }
               const [repointed] = await tx
                 .update(itemRelationships)
                 .set({
@@ -1249,7 +1261,7 @@ app.post(
               // a structure consumer is a line removed and a line added; its
               // own properties did not change, so `relationship.updated`
               // would say the wrong thing. Same relationship id on both.
-              if (before && repointed) {
+              if (repointed) {
                 await publishStructureEdges(tx, RELATIONSHIP_REMOVED, [
                   { edge: before, actorId: user.id },
                 ])

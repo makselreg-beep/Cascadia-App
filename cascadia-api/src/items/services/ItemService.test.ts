@@ -10,6 +10,7 @@
  * Run: npm run test -- src/items/services/ItemService.test.ts
  */
 
+import { randomUUID } from 'node:crypto'
 import {
   afterAll,
   afterEach,
@@ -18,14 +19,21 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest'
 import { and, eq } from 'drizzle-orm'
+import { Hono } from 'hono'
 import { LIFECYCLE_IDS } from '@cascadia/commons/items/lifecycle-ids'
 import { ItemService } from './ItemService'
 import type { Part } from '@cascadia/commons/items/types/part'
 import type { TestUser } from '@/__tests__/fixtures/users'
 import { TestDatabase } from '@/__tests__/helpers/db'
-import { insertTestUser } from '@/__tests__/fixtures/users'
+import {
+  assignRoleToUser,
+  createCustomTestRole,
+  insertTestRole,
+  insertTestUser,
+} from '@/__tests__/fixtures/users'
 import {
   ItemCheckoutRequiredError,
   NotFoundError,
@@ -37,21 +45,34 @@ import { LifecycleService } from '@/services/LifecycleService'
 import {
   branchItems,
   branches,
+  cadModelNodeLinks,
   changeOrders,
   commits,
   designCrossReferences,
   designs,
+  items,
+  itemFieldChanges,
+  itemRelationships,
+  itemVersions,
   lifecycleHistory,
   lifecycleInstances,
   programs,
   tasks,
+  vaultFiles,
+  vaultFileTransferPlacements,
 } from '@/db/schema'
 import { itemUpdateSchemaFor } from '@/api/schemas'
 import { takeFirst } from '@/db/take-first'
 import { CrossDesignReferenceService } from '@/services/CrossDesignReferenceService'
 import { DesignService } from '@/services/DesignService'
+import { CommitService } from '@/services/CommitService'
+import { ThreadCacheService } from '@/services/ThreadCacheService'
+import { VersionResolver } from '@/services/VersionResolver'
+import { FileService } from '@/vault/services/FileService'
 import { ProgramService } from '@/services/ProgramService'
 import { permissionService } from '@/auth/permission-service'
+import { SessionManager } from '@/auth/session'
+import partsRoutes from '@/server/routes/parts'
 
 // Import to register item types
 import '@/items/registerItemTypes.server'
@@ -139,6 +160,467 @@ describe('ItemService', () => {
 
   afterEach(async () => {
     await testDb.rollback()
+  })
+
+  describe('movePartToDesign', () => {
+    async function fixture(programId?: string) {
+      const target = await DesignService.create(
+        {
+          name: 'Move target',
+          code: `MOVE-${uniquePrefix}`,
+          designType: 'Engineering',
+          programId,
+        },
+        user.id,
+      )
+      const part = takeFirst(
+        await testDb.db
+          .insert(items)
+          .values({
+            itemType: 'Part',
+            masterId: randomUUID(),
+            state: await LifecycleService.getInitialStateId('Part'),
+            itemNumber: `MOVE-${uniquePrefix}`,
+            name: 'Untracked part',
+            revision: 'A',
+            designId,
+            createdBy: user.id,
+            modifiedBy: user.id,
+          })
+          .returning(),
+      )
+      const input = {
+        expectedSourceDesignId: designId,
+        targetDesignId: target.id,
+      }
+      return { part, input, target }
+    }
+
+    async function expectNoMove(id: string) {
+      const [stored] = await testDb.db
+        .select()
+        .from(items)
+        .where(eq(items.id, id))
+      expect(stored?.designId).toBe(designId)
+      expect(stored?.commitId).toBeNull()
+      expect(
+        await testDb.db
+          .select()
+          .from(itemVersions)
+          .where(eq(itemVersions.itemId, id)),
+      ).toEqual([])
+    }
+
+    it('moves a tracked part through the API with history, file versions, BOM and CAD links in place', async () => {
+      const { part, input } = await fixture()
+      const source = (await DesignService.getDefaultBranch(designId))!
+      const child = takeFirst(
+        await testDb.db
+          .insert(items)
+          .values({
+            masterId: randomUUID(),
+            itemNumber: `LIB-${uniquePrefix}`,
+            revision: 'A',
+            itemType: 'Part',
+            state: part.state,
+            designId,
+            createdBy: user.id,
+            modifiedBy: user.id,
+          })
+          .returning(),
+      )
+      const original = await CommitService.create(
+        {
+          branchId: source.id,
+          message: 'Original part',
+          itemChanges: [{ itemId: part.id, changeType: 'added' }],
+        },
+        user.id,
+      )
+      const tracked = takeFirst(
+        await testDb.db
+          .insert(branchItems)
+          .values({
+            branchId: source.id,
+            itemMasterId: part.masterId,
+            baseItemId: part.id,
+            currentItemId: part.id,
+          })
+          .returning(),
+      )
+      const files = await testDb.db
+        .insert(vaultFiles)
+        .values(
+          [
+            { fileName: 'assembly.step', fileVersion: 1 },
+            { fileName: 'assembly.step', fileVersion: 2 },
+            { fileName: 'notes.txt', fileVersion: 1 },
+          ].map(({ fileName, fileVersion }, index) => ({
+            itemId: part.id,
+            branchId: fileName === 'assembly.step' ? source.id : null,
+            fileName,
+            originalFileName: fileName,
+            fileHash: String(index).repeat(64),
+            storagePath: `test/${fileVersion}-${fileName}`,
+            fileSize: 32,
+            mimeType:
+              fileName === 'assembly.step' ? 'application/step' : 'text/plain',
+            fileVersion,
+            isLatestVersion: fileName === 'notes.txt' || fileVersion === 2,
+            isPrimaryModel: fileVersion === 2,
+            uploadedBy: user.id,
+          })),
+        )
+        .returning()
+      const edge = takeFirst(
+        await testDb.db
+          .insert(itemRelationships)
+          .values({
+            sourceId: part.id,
+            targetId: child.id,
+            relationshipType: 'BOM',
+            referenceDesignator: 'A1',
+            quantity: '2',
+            createdBy: user.id,
+          })
+          .returning(),
+      )
+      const parent = takeFirst(
+        await testDb.db
+          .insert(items)
+          .values({
+            masterId: randomUUID(),
+            itemNumber: `PARENT-${uniquePrefix}`,
+            revision: 'A',
+            itemType: 'Part',
+            state: part.state,
+            designId,
+            createdBy: user.id,
+            modifiedBy: user.id,
+          })
+          .returning(),
+      )
+      const incoming = takeFirst(
+        await testDb.db
+          .insert(itemRelationships)
+          .values({
+            sourceId: parent.id,
+            targetId: part.id,
+            relationshipType: 'Child Part',
+            sourceDesignId: designId,
+            targetDesignId: designId,
+            createdBy: user.id,
+          })
+          .returning(),
+      )
+      const cad = takeFirst(
+        await testDb.db
+          .insert(cadModelNodeLinks)
+          .values({
+            assemblyMasterId: part.masterId,
+            partMasterId: child.masterId,
+            nodeKey: 'A1',
+          })
+          .returning(),
+      )
+      const role = await insertTestRole(
+        testDb.db,
+        createCustomTestRole(`Transfer ${uniquePrefix}`, { parts: ['update'] }),
+      )
+      await assignRoleToUser(testDb.db, user.id, role.id)
+      permissionService.clearCache()
+      const { sessionToken } = await SessionManager.createSession(user.id)
+      const app = new Hono().route('/api/v1/parts', partsRoutes)
+      const response = await app.request(
+        `/api/v1/parts/${part.id}/move-to-design`,
+        {
+          method: 'POST',
+          headers: {
+            Cookie: `session=${sessionToken}`,
+            Origin: 'http://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(input),
+        },
+      )
+      const body = await response.json()
+      expect(response.status, JSON.stringify(body)).toBe(200)
+      const moved = body.data as {
+        id: string
+        masterId: string
+        designId: string
+        commitId: string
+      }
+      expect(moved).toMatchObject({
+        id: part.id,
+        masterId: part.masterId,
+        designId: input.targetDesignId,
+      })
+      const [commit] = await testDb.db
+        .select()
+        .from(commits)
+        .where(eq(commits.id, moved.commitId))
+      expect(commit?.designId).toBe(input.targetDesignId)
+      const [version] = await testDb.db
+        .select()
+        .from(itemVersions)
+        .where(eq(itemVersions.commitId, moved.commitId))
+      expect(version).toMatchObject({ itemId: part.id, changeType: 'added' })
+      const [link] = await testDb.db
+        .select()
+        .from(itemFieldChanges)
+        .where(
+          and(
+            eq(itemFieldChanges.itemVersionId, version!.id),
+            eq(itemFieldChanges.fieldName, 'transferSourceCommitId'),
+          ),
+        )
+      const [exit] = await testDb.db
+        .select()
+        .from(itemVersions)
+        .where(
+          and(
+            eq(itemVersions.itemId, part.id),
+            eq(itemVersions.changeType, 'deleted'),
+          ),
+        )
+      expect(link?.newValue).toBe(exit?.commitId)
+      expect(
+        await VersionResolver.getItemAtCommit(part.masterId, original.id),
+      ).toMatchObject({
+        id: part.id,
+        masterId: part.masterId,
+        itemNumber: part.itemNumber,
+        revision: part.revision,
+      })
+      expect(
+        await VersionResolver.getReleasedVersion(part.masterId, designId),
+      ).toBeNull()
+      expect(
+        await VersionResolver.getReleasedVersion(
+          part.masterId,
+          input.targetDesignId,
+        ),
+      ).toMatchObject({
+        id: part.id,
+        masterId: part.masterId,
+        itemNumber: part.itemNumber,
+        revision: part.revision,
+      })
+      expect(
+        await testDb.db
+          .select()
+          .from(branchItems)
+          .where(eq(branchItems.id, tracked.id)),
+      ).toEqual([{ ...tracked, changeType: 'deleted' }])
+      const fileRows = await testDb.db
+        .select()
+        .from(vaultFiles)
+        .where(eq(vaultFiles.itemId, part.id))
+      expect(fileRows).toHaveLength(files.length)
+      const target = (await DesignService.getDefaultBranch(
+        input.targetDesignId,
+      ))!
+      const targetFiles = files.map((file) => ({
+        ...file,
+        branchId: file.branchId === source.id ? target.id : null,
+      }))
+      expect(fileRows).toEqual(expect.arrayContaining(targetFiles))
+      const historical = await FileService.listItemFilesAtContext(part.id, {
+        commitId: original.id,
+      })
+      expect(historical).toHaveLength(files.length)
+      expect(historical).toEqual(expect.arrayContaining(files))
+      expect(
+        await FileService.listItemFilesAtContext(part.id, {
+          branchId: source.id,
+        }),
+      ).toEqual(expect.arrayContaining(files))
+      expect(
+        await FileService.listItemFilesAtContext(part.id, {
+          branchId: target.id,
+        }),
+      ).toEqual(expect.arrayContaining(targetFiles))
+      const contents = Buffer.from('test file contents')
+      const retrieve = vi.fn().mockResolvedValue(contents)
+      const storage = vi.spyOn(FileService, 'getStorage').mockResolvedValue({
+        type: 'local',
+        retrieve,
+        store: vi.fn(),
+        createReadStream: vi.fn(),
+        delete: vi.fn(),
+        exists: vi.fn(),
+        getSize: vi.fn(),
+      })
+      try {
+        for (const file of historical) {
+          expect(await FileService.downloadFile(file.id, user.id)).toEqual(
+            contents,
+          )
+          expect(retrieve).toHaveBeenLastCalledWith(file.storagePath)
+        }
+      } finally {
+        storage.mockRestore()
+      }
+      expect(
+        await testDb.db
+          .select()
+          .from(itemRelationships)
+          .where(eq(itemRelationships.id, edge.id)),
+      ).toEqual([edge])
+      expect(
+        await testDb.db
+          .select()
+          .from(itemRelationships)
+          .where(eq(itemRelationships.id, incoming.id)),
+      ).toEqual([{ ...incoming, targetDesignId: input.targetDesignId }])
+      expect(
+        await testDb.db
+          .select()
+          .from(cadModelNodeLinks)
+          .where(eq(cadModelNodeLinks.id, cad.id)),
+      ).toEqual([cad])
+    })
+
+    it('rolls back the transfer when file placement fails after its writes', async () => {
+      const { part, input } = await fixture()
+      const source = (await DesignService.getDefaultBranch(designId))!
+      const target = (await DesignService.getDefaultBranch(
+        input.targetDesignId,
+      ))!
+      const file = takeFirst(
+        await testDb.db
+          .insert(vaultFiles)
+          .values({
+            itemId: part.id,
+            branchId: source.id,
+            fileName: 'rollback.txt',
+            originalFileName: 'rollback.txt',
+            fileHash: 'a'.repeat(64),
+            storagePath: 'test/rollback.txt',
+            fileSize: 32,
+            mimeType: 'text/plain',
+            uploadedBy: user.id,
+          })
+          .returning(),
+      )
+      const transfer = FileService.transferFilePlacements.bind(FileService)
+      const placement = vi
+        .spyOn(FileService, 'transferFilePlacements')
+        .mockImplementationOnce(async (...args) => {
+          await transfer(...args)
+          throw new Error('file placement failed')
+        })
+      try {
+        await expect(
+          ItemService.movePartToDesign(part.id, input, user.id),
+        ).rejects.toThrow('file placement failed')
+        await expectNoMove(part.id)
+        expect(await DesignService.getDefaultBranch(designId)).toMatchObject({
+          headCommitId: source.headCommitId,
+        })
+        expect(
+          await DesignService.getDefaultBranch(input.targetDesignId),
+        ).toMatchObject({ headCommitId: target.headCommitId })
+        expect(
+          await testDb.db
+            .select()
+            .from(vaultFiles)
+            .where(eq(vaultFiles.id, file.id)),
+        ).toEqual([file])
+        expect(
+          await testDb.db
+            .select()
+            .from(vaultFileTransferPlacements)
+            .where(eq(vaultFileTransferPlacements.fileId, file.id)),
+        ).toEqual([])
+      } finally {
+        placement.mockRestore()
+      }
+    })
+
+    it('rejects an active lock without changing the part or its history', async () => {
+      const { part, input } = await fixture()
+      await testDb.db
+        .update(items)
+        .set({
+          lockedBy: user.id,
+          lockedAt: new Date(),
+        })
+        .where(eq(items.id, part.id))
+      await expect(
+        ItemService.movePartToDesign(part.id, input, user.id),
+      ).rejects.toThrow('Check in the part and its files before moving it')
+      await expectNoMove(part.id)
+    })
+
+    it('rejects a stale source Design without changing the part or its history', async () => {
+      const { part, input } = await fixture()
+      await expect(
+        ItemService.movePartToDesign(
+          part.id,
+          {
+            expectedSourceDesignId: input.targetDesignId,
+            targetDesignId: designId,
+          },
+          user.id,
+        ),
+      ).rejects.toThrow('source Design changed')
+      await expectNoMove(part.id)
+    })
+
+    it('rejects a caller without target Design access before writing', async () => {
+      const program = await ProgramService.create(
+        {
+          name: 'Restricted move target',
+          code: `RESTRICTED-${uniquePrefix}`,
+        },
+        user.id,
+      )
+      const { part, input } = await fixture(program.id)
+      const outsider = await insertTestUser(testDb.db)
+      await expect(
+        ItemService.movePartToDesign(part.id, input, outsider.id),
+      ).rejects.toThrow(PermissionDeniedError)
+      await expectNoMove(part.id)
+    })
+
+    it('rolls back the source commit if the destination commit fails', async () => {
+      const { part, input } = await fixture()
+      const source = (await DesignService.getDefaultBranch(designId))!
+      const target = (await DesignService.getDefaultBranch(
+        input.targetDesignId,
+      ))!
+      const create = CommitService.create.bind(CommitService)
+      const writeCommit = vi
+        .spyOn(CommitService, 'create')
+        .mockImplementationOnce(create)
+        .mockRejectedValueOnce(new Error('destination commit failed'))
+      const invalidate = vi.spyOn(ThreadCacheService, 'invalidateForItemsSoon')
+      try {
+        await expect(
+          ItemService.movePartToDesign(part.id, input, user.id),
+        ).rejects.toThrow('destination commit failed')
+        expect(writeCommit).toHaveBeenCalledTimes(2)
+        expect(invalidate).not.toHaveBeenCalled()
+        await expectNoMove(part.id)
+        expect(await DesignService.getDefaultBranch(designId)).toMatchObject({
+          headCommitId: source.headCommitId,
+        })
+        expect(
+          await DesignService.getDefaultBranch(input.targetDesignId),
+        ).toMatchObject({ headCommitId: target.headCommitId })
+        expect(
+          await testDb.db
+            .select()
+            .from(branchItems)
+            .where(eq(branchItems.itemMasterId, part.masterId)),
+        ).toEqual([])
+      } finally {
+        writeCommit.mockRestore()
+        invalidate.mockRestore()
+      }
+    })
   })
 
   describe('create', () => {

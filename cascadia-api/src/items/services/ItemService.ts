@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { and, eq, ne, or } from 'drizzle-orm'
 import { ZodError } from 'zod'
 import { db, withTx } from '../../db'
+import { lockBomParentsForItemDeletion } from '../../services/bom-lock'
 import { branchItems, branches, designs, items } from '../../db/schema'
 import {
   ITEM_CREATED,
@@ -32,6 +33,7 @@ import '../type-handlers/init'
 import {
   AlreadyExistsError,
   BranchProtectionError,
+  ConflictError,
   InternalError,
   NotFoundError,
   PermissionDeniedError,
@@ -584,6 +586,16 @@ export class ItemService {
     })
   }
 
+  static async movePartToDesign(
+    id: string,
+    input: { targetDesignId: string; expectedSourceDesignId: string },
+    userId: string,
+  ) {
+    const { DesignTransferService } =
+      await import('../../services/DesignTransferService')
+    return DesignTransferService.movePart(id, input, userId)
+  }
+
   /**
    * Update an existing item
    *
@@ -888,7 +900,27 @@ export class ItemService {
         updateData.attributes = data.attributes
       }
 
-      await tx.update(items).set(updateData).where(eq(items.id, id))
+      const updatedRows = await tx
+        .update(items)
+        .set(updateData)
+        .where(
+          and(
+            eq(items.id, id),
+            oldItem.itemType === 'Part' && oldItem.designId
+              ? eq(items.designId, oldItem.designId)
+              : undefined,
+          ),
+        )
+        .returning({ id: items.id })
+      if (
+        updatedRows.length === 0 &&
+        oldItem.itemType === 'Part' &&
+        oldItem.designId
+      ) {
+        throw new ConflictError(
+          'The part Design changed before saving. Refresh and retry.',
+        )
+      }
 
       // Update type-specific data
       await this.updateTypeSpecificData(oldItem.itemType, id, data, tx)
@@ -1199,6 +1231,7 @@ export class ItemService {
 
         await this.retireOwnedBranches(id, userId, tx)
         await this.releaseBranchTracking(item, id, tx)
+        await lockBomParentsForItemDeletion(tx, [id])
         const [deleted] = await tx
           .delete(items)
           .where(and(eq(items.id, id), checkoutFence(items.lockGeneration)))

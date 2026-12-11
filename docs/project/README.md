@@ -41,6 +41,7 @@ A successful typecheck is not proof of runtime correctness. A successful build i
 ## Session closeout
 
 Before ending a substantial session, update the handover files and push/commit the documentation with the code changes where practical. The final response should state:
+
 - what changed and commit SHA;
 - what checks actually ran and their outcomes;
 - what remains next;
@@ -51,3 +52,7 @@ Before ending a substantial session, update the handover files and push/commit t
 The project owner is developing an engineering PLM environment for Abelle. The stated business goal is to make product-matrix expansion and transfer of products into production faster and more flexible. The initial CAD integration target discussed in the project is KOMPAS-3D.
 
 The owner works locally on Windows PowerShell 5.1 and uses Docker for Node-based project commands. Keep instructions compatible with that environment unless the owner changes it.
+
+## Start the next session
+
+Use `feature/cad-checkin-sync` at the published handover checkpoint. The running single-server application and database are recorded in [deployment status](DEPLOYMENT_STATUS.md). Begin with the first open stability item in [TODO](TODO.md). Use approved test records for any live write and keep large test runs off the working database.

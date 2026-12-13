@@ -1,18 +1,22 @@
 # Local deployment status
 
-Last verified: 2026-12-11
+Last verified: 2026-12-13
 
 | Component   | Running configuration                                                                                               |
 | ----------- | ------------------------------------------------------------------------------------------------------------------- |
-| Web and API | [localhost:3100](http://localhost:3100), `cascadia-plm3-app-1`, image `cascadia-plm3-app:cross-design-bom-20261211` |
-| Jobs        | `cascadia-plm3-jobs-worker-1`, image `cascadia-plm3-jobs-worker:child-part-fix-20261211`                            |
+| Web and API | [localhost:3100](http://localhost:3100), `cascadia-plm3-app-1`, image `cascadia-plm3-app:bridge-022` |
+| Jobs        | `cascadia-plm3-jobs-worker-1`, image `cascadia-plm3-jobs-worker:bridge-022`                            |
 | PostgreSQL  | `cascadia-plm3-postgres-1`, PostgreSQL 18, database `cascadia`                                                      |
 | RabbitMQ    | `cascadia-plm3-rabbitmq-1`, RabbitMQ 3                                                                              |
 | Compose     | Project `cascadia-plm3`, [single-server deployment](../orchestration/deployments/single-server/)                    |
-| Source      | `feature/cad-checkin-sync`, working tree built over `6e8e39ada08cb816662281b168aad51d07671f7f`                      |
+| Source      | `codex/abelle-cad-bridge-v01`, release checkpoint `4b0beb1`                      |
 | Build       | Windows PowerShell and Docker, `node:22-bookworm`, dependency volume `cascadia-plm3-node-modules`                   |
 
-All four services reported healthy. The root page, `/parts` and `/api/v1/health` returned HTTP 200. Drizzle reports 21 migrations through `0020_vault_file_transfer_placements`, and the placement table exists. The app exposes Move to Design in OpenAPI and serves the cross-Design picker bundle. This rollout replaced only app and preserved the other container IDs and persistent mounts.
+All four Compose services are healthy. App and jobs-worker were recreated from their existing release images. PostgreSQL and RabbitMQ retained their container IDs. All volume names and mount destinations, including the shared Vault, match the pre-deployment inventory.
+
+The production target was verified as postgres:5432/cascadia both in the running app and in the migration image. With app and worker stopped, pg_dump created a custom-format backup (355,814 bytes). pg_restore read the complete archive to /dev/null; the SHA-256 of the Windows copy matched the container copy. Backup: %LOCALAPPDATA%\Cascadia\Backups\cascadia-before-0021-20261213-210352.dump. SHA-256: 77bef39aa23704acbee7cf0779564f88238ed6204157884729c7843d2e4cb78d.
+
+The release image ran npm run db:migrate. The journal advanced from 21 entries through 0020 to 22 through 0021_shared_cad_documents. The cad_part_embodiments table exists. After rollout, / and /parts served HTML with application scripts and /api/v1/health returned HTTP 200. Live OpenAPI contains the CAD document, embodiment binding and batch SHA-256 search routes. Verification used read-only requests.
 
 ## Repeat the local deployment
 

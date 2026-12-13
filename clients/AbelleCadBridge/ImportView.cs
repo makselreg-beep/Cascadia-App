@@ -23,6 +23,7 @@ internal sealed partial class Bridge
     Cascadia api;
     Map plan;
     bool busy;
+    readonly Button createParts=new Button {Text="Создать Parts",AutoSize=true};
 
     sealed class Choice {
         internal Map Design;
@@ -38,6 +39,25 @@ internal sealed partial class Bridge
         var page=new TabPage("План импорта");
         var tools=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true};
         SetupReview(tools);
+        tools.Controls.Add(createParts);
+        createParts.Click+=async delegate {
+            grid.EndEdit();
+            RenderRows();
+            var rows=Proposals.ToList();
+            if(((List<object>)plan["structuralConflicts"]).Count>0) {
+                MessageBox.Show(this,"Устраните структурные конфликты плана."); return;
+            }
+            if(MessageBox.Show(this,"Создать новые Parts по всем строкам плана в назначенных Designs на "+api.Server+
+                "? Всего строк: "+rows.Count+". Уже созданные и подтверждённые Parts будут пропущены.",
+                "Подтверждение создания Parts",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            SetBusy(true); grid.Enabled=tools.Enabled=false;
+            try {
+                var progress=new Progress<string>(s=>connection.Text=s);
+                string result=await Task.Run(()=>PartImport.Run(api,rows,progress));
+                MessageBox.Show(this,result);
+            } catch(Exception ex){MessageBox.Show(this,ex.Message,"Создание остановлено");}
+            finally {grid.Enabled=tools.Enabled=true; SetBusy(false);connection.Text="Подключено • "+api.Server;}
+        };
         page.Controls.AddRange(new Control[]{grid,detail,totals,tools});
         tabs.TabPages.Add(cad);
         tabs.TabPages.Add(page);
@@ -58,6 +78,7 @@ internal sealed partial class Bridge
         read.Enabled=!busy && !reading;
         prepare.Enabled=!reading && !busy && json!=null && api!=null && designs.SelectedItem!=null;
         export.Enabled=!busy && plan!=null;
+        createParts.Enabled=!busy && !reading && plan!=null && api!=null;
     }
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;

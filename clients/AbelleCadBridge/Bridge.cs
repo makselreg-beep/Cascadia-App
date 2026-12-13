@@ -23,7 +23,7 @@ internal sealed partial class Bridge : Form
 
     internal Bridge()
     {
-        Text = "Abelle CAD Bridge v0.2.2";
+        Text = "Abelle CAD Bridge v0.3";
         Width = 960;
         Height = 690;
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };

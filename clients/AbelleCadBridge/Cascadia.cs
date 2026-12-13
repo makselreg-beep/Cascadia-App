@@ -27,6 +27,14 @@ internal sealed class Cascadia
             throw new ArgumentException("Введите адрес HTTPS или локальный адрес HTTP.");
     }
 
+    internal string Server { get { return origin.AbsoluteUri; } }
+    internal Map CreatePart(Proposal part) {
+        var metadata = new Map { {"marking",part.Marking},{"objectType",part.Type},{"embodimentIndex",part.Embodiment} };
+        var data = Request("items", new Map { {"itemType","Part"},{"designId",part.TargetDesign},{"name",part.Name},
+            {"attributes",new Map { {"abelleCad",metadata} }} });
+        return (Map)data["item"];
+    }
+
     Map Request(string path, Map body = null)
     {
         var request = (HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/" + path));
@@ -41,7 +49,7 @@ internal sealed class Cascadia
         }
         using (var response = GetResponse(request, path == "auth/login"))
         using (var reader = new StreamReader(response.GetResponseStream())) {
-            if (response.StatusCode != HttpStatusCode.OK) throw new IOException("HTTP " + (int)response.StatusCode);
+            if (response.StatusCode != (path=="items" ? HttpStatusCode.Created : HttpStatusCode.OK)) throw new IOException("HTTP " + (int)response.StatusCode);
             if (path == "auth/login" && origin.Scheme == "http" && origin.IsLoopback) {
                 // Framework omits Secure cookies on HTTP localhost. Match browser
                 // loopback behavior within this fixed-origin, redirect-free session.

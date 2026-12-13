@@ -20,3 +20,5 @@ Checkout generations, the group checkout implementation, the Parts UI, transacti
 2026-12-13 — v0.2.2 supports shared Vault documents and version-scoped Part embodiment bindings. Next: approved migration/rollout, coordinated editing, and confirmed server-side validation of KOMPAS embodiment catalogues before enabling an import writer.
 
 2026-12-13 — Production rollout and authenticated v0.2.2 planning acceptance completed (a3456f7 rollout). Remaining production validation: confirm that a known accessible, byte-identical Vault version appears with the correct version and available Part/embodiment links.
+
+2026-12-13 — Step 5.1 implementation and isolated restart check complete (base c63430ed). For manual acceptance, review a small control plan on a test server and check the confirmation dialog, progress and journal location.

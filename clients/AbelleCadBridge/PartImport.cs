@@ -12,7 +12,7 @@ internal static class PartImport
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool MoveFileEx(string source,string destination,int flags);
 
-    static void Save(string path, Dictionary<string,Map> journal) {
+    internal static void Save(string path, Dictionary<string,Map> journal) {
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try {
             byte[] bytes=Encoding.UTF8.GetBytes(Data.Json().Serialize(journal));
@@ -31,12 +31,15 @@ internal static class PartImport
         return Guid.TryParse(value,out id) && id!=Guid.Empty;
     }
 
-    internal static string Run(Cascadia api,List<Proposal> rows,IProgress<string> progress) {
+    internal static string JournalPath(Cascadia api) {
         string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Abelle","CadBridge","PartImports");
         Directory.CreateDirectory(folder);
-        string path;
         using(var hash=SHA256.Create())
-            path=Path.Combine(folder,BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(api.Server))).Replace("-","")+".json");
+            return Path.Combine(folder,BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(api.Server))).Replace("-","")+".json");
+    }
+
+    internal static string Run(Cascadia api,List<Proposal> rows,IProgress<string> progress) {
+        string path=JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
             var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
             var pending=new List<Proposal>();

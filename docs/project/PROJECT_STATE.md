@@ -122,3 +122,5 @@ Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.
 2026-12-13 — v0.2.2 production acceptance on codex/abelle-cad-bridge-v01 (implementation 4b0beb1, rollout a3456f7). The user authenticated and prepared the Residental R310 V plan. The UI reported 227 new Parts, 0 reused Parts, 170 new physical files, 0 identical files and 0 conflicts. Batch SHA-256 lookup completed and individual Design selection was available. No import was performed. Positive hash matching in production remains unverified.
 
 2026-12-13 — On codex/abelle-cad-bridge-v01, based on c63430ed, Bridge v0.3 step 5.1 creates Parts in individually assigned Designs and records returned item and master IDs locally. Windows EXE built. Isolated API/database check passed for three Parts across two Designs and a second process skipped all three. Manual WinForms acceptance remains open.
+
+2026-12-13 — Bridge v0.3 step 5.2 on codex/abelle-cad-bridge-v01 (base 336577b) supports confirmed, additive BOM creation. The isolated cross-Design check passed. The client build is available under clients/AbelleCadBridge/bin/v0.3.

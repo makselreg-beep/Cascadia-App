@@ -17,6 +17,9 @@ internal static class Data
 
 internal sealed class Cascadia
 {
+    internal sealed class BomRejected : IOException {
+        internal BomRejected(string message):base(message){}
+    }
     readonly Uri origin;
     readonly CookieContainer cookies = new CookieContainer();
     public Cascadia(string address)
@@ -35,6 +38,16 @@ internal sealed class Cascadia
         return (Map)data["item"];
     }
 
+    internal Map Part(string id) {return (Map)Request("parts/"+Guid.Parse(id))["part"];}
+    internal List<Map> Bom(string id) {
+        return Request("items/"+Guid.Parse(id)+"/relationships?type=BOM").Rows("relationships").ToList();
+    }
+    internal void AddBom(List<Map> lines) {
+        var result=Request("relationships/batch-create",new Map{{"relationships",lines},{"replaceExisting",false}});
+        if(result.Rows("errors").Any() || Convert.ToInt32(result["created"])+Convert.ToInt32(result["skipped"])!=lines.Count)
+            throw new IOException("Сервер не подтвердил все строки BOM.");
+    }
+
     Map Request(string path, Map body = null)
     {
         var request = (HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/" + path));
@@ -49,7 +62,7 @@ internal sealed class Cascadia
         }
         using (var response = GetResponse(request, path == "auth/login"))
         using (var reader = new StreamReader(response.GetResponseStream())) {
-            if (response.StatusCode != (path=="items" ? HttpStatusCode.Created : HttpStatusCode.OK)) throw new IOException("HTTP " + (int)response.StatusCode);
+            if (response.StatusCode != (path=="items" || path=="relationships/batch-create" ? HttpStatusCode.Created : HttpStatusCode.OK)) throw new IOException("HTTP " + (int)response.StatusCode);
             if (path == "auth/login" && origin.Scheme == "http" && origin.IsLoopback) {
                 // Framework omits Secure cookies on HTTP localhost. Match browser
                 // loopback behavior within this fixed-origin, redirect-free session.
@@ -66,6 +79,20 @@ internal sealed class Cascadia
         catch (WebException ex) {
             using (var response = ex.Response as HttpWebResponse) {
                 if (response == null) throw;
+                int status=(int)response.StatusCode;
+                if(request.RequestUri.AbsolutePath=="/api/v1/relationships/batch-create" &&
+                    new[]{400,401,403,404,409,422,423}.Contains(status)) {
+                    string reason=response.StatusDescription;
+                    using(var reader=new StreamReader(response.GetResponseStream())) {
+                        try {
+                            var body=Data.Json().Deserialize<Map>(reader.ReadToEnd());
+                            object error;
+                            if(body!=null && body.TryGetValue("error",out error) && error is Map && ((Map)error).S("message")!="")
+                                reason=((Map)error).S("message");
+                        } catch(ArgumentException) { }
+                    }
+                    throw new BomRejected("Cascadia отклонила создание BOM (HTTP "+status+"): "+reason);
+                }
                 if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException(request.RequestUri.AbsolutePath);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                     throw new IOException(signingIn

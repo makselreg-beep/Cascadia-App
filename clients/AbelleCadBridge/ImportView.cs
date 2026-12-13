@@ -24,6 +24,7 @@ internal sealed partial class Bridge
     Map plan;
     bool busy;
     readonly Button createParts=new Button {Text="Создать Parts",AutoSize=true};
+    readonly Button createBom=new Button {Text="Создать BOM",AutoSize=true};
 
     sealed class Choice {
         internal Map Design;
@@ -40,6 +41,26 @@ internal sealed partial class Bridge
         var tools=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true};
         SetupReview(tools);
         tools.Controls.Add(createParts);
+        tools.Controls.Add(createBom);
+        createBom.Click+=async delegate {
+            grid.EndEdit();
+            RenderRows();
+            if(((List<object>)plan["structuralConflicts"]).Count>0) {
+                MessageBox.Show(this,"Устраните структурные конфликты плана."); return;
+            }
+            var rows=Proposals.ToList();
+            var lines=Data.Json().Deserialize<List<Map>>(Data.Json().Serialize(plan["bom"]));
+            if(MessageBox.Show(this,"Создать BOM на "+api.Server+" по всему плану, включая подтверждённые существующие Parts? Строк: "+
+                lines.Count+". При расхождении состава операция остановится.","Подтверждение BOM",
+                MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            SetBusy(true); grid.Enabled=tools.Enabled=false;
+            try {
+                var progress=new Progress<string>(s=>connection.Text=s);
+                string result=await Task.Run(()=>BomImport.Run(api,rows,lines,progress));
+                MessageBox.Show(this,result);
+            } catch(Exception ex){MessageBox.Show(this,ex.Message,"Создание BOM остановлено");}
+            finally {grid.Enabled=tools.Enabled=true; SetBusy(false);connection.Text="Подключено • "+api.Server;}
+        };
         createParts.Click+=async delegate {
             grid.EndEdit();
             RenderRows();
@@ -79,6 +100,7 @@ internal sealed partial class Bridge
         prepare.Enabled=!reading && !busy && json!=null && api!=null && designs.SelectedItem!=null;
         export.Enabled=!busy && plan!=null;
         createParts.Enabled=!busy && !reading && plan!=null && api!=null;
+        createBom.Enabled=createParts.Enabled;
     }
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;

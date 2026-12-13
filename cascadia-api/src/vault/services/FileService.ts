@@ -3181,6 +3181,38 @@ export class FileService {
     return { stream, file }
   }
 
+  static async findByHashes(hashes: string[], scope: AccessScope | null) {
+    return db
+      .select({
+        versionId: vaultFiles.id,
+        fileName: vaultFiles.fileName,
+        originalFileName: vaultFiles.originalFileName,
+        fileHash: vaultFiles.fileHash,
+        fileSize: vaultFiles.fileSize,
+        fileVersion: vaultFiles.fileVersion,
+        isLatestVersion: vaultFiles.isLatestVersion,
+        branchId: vaultFiles.branchId,
+        itemId: items.id,
+        itemType: items.itemType,
+        currentItem: items.isCurrent,
+        itemNumber: items.itemNumber,
+        name: items.name,
+        designId: designs.id,
+        designName: designs.name,
+      })
+      .from(vaultFiles)
+      .innerJoin(items, eq(items.id, vaultFiles.itemId))
+      .innerJoin(designs, eq(designs.id, items.designId))
+      .where(
+        and(
+          accessScopeCondition(scope) ?? undefined,
+          notDeleted(),
+          isNull(vaultFiles.deletedAt),
+          inArray(sql<string>`lower(${vaultFiles.fileHash})`, hashes),
+        ),
+      )
+  }
+
   /**
    * List files across items with item and uploader context.
    * Used for the vault/files browser page.

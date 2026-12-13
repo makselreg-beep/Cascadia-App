@@ -360,7 +360,61 @@ app.post(
 // Parameterized routes with :fileId
 // =============================================
 
-// GET /api/files
+const hashSearchBody = z.object({
+  hashes: z
+    .array(z.string().regex(/^[0-9a-f]{64}$/i))
+    .min(1)
+    .max(1000),
+})
+
+app.post(
+  '/search-by-sha256',
+  adapt(
+    apiHandler<{}, z.infer<typeof hashSearchBody>>(
+      {
+        permission: ['documents', 'read'],
+        body: hashSearchBody,
+        openapi: {
+          summary: 'Find accessible Vault file versions by stored SHA-256',
+          request: { body: { schema: hashSearchBody } },
+          responses: {
+            200: {
+              schema: z.object({
+                matches: z.array(
+                  z.object({
+                    versionId: z.string().uuid(),
+                    fileName: z.string(),
+                    originalFileName: z.string(),
+                    fileHash: z.string(),
+                    fileSize: z.number(),
+                    fileVersion: z.number(),
+                    isLatestVersion: z.boolean(),
+                    branchId: z.string().uuid().nullable(),
+                    itemId: z.string().uuid(),
+                    itemType: z.string(),
+                    currentItem: z.boolean(),
+                    itemNumber: z.string(),
+                    name: z.string().nullable(),
+                    designId: z.string().uuid(),
+                    designName: z.string(),
+                  }),
+                ),
+              }),
+            },
+          },
+        },
+      },
+      async ({ body, user }) => {
+        const scope = await AccessControlService.getAccessScope(user.id)
+        const hashes = [
+          ...new Set(body.hashes.map((hash) => hash.toLowerCase())),
+        ]
+        return { matches: await FileService.findByHashes(hashes, scope) }
+      },
+    ),
+  ),
+)
+
 app.get(
   '/',
   adapt(

@@ -7,7 +7,10 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 internal sealed class Proposal
 {
     public string Key, Marking, Name, Type, Embodiment, File, Action, Status, Reason;
-    public List<object> Candidates = new List<object>();
+    public List<Map> Candidates = new List<Map>();
+    public List<Map> Matches = new List<Map>();
+    public string TargetDesign, ConfirmedPart, ConfirmedVersion, DocumentKey, Hash, BaseReason;
+    public bool ExplicitNew;
     public string[] Positions;
 }
 
@@ -81,9 +84,12 @@ internal static class Planner
                     if(Match(Path.GetFileName(proposal.File),remote.S("originalFileName"))) hits.Add("имя файла");
                     if(Match(file.S("FileSha256"),remote.S("fileHash"))) hits.Add("SHA-256");
                 }
-                if(hits.Count>0) proposal.Candidates.Add(new {itemId=part.S("id"),itemNumber=part.S("itemNumber"), reasons=hits});
+                if(hits.Count>0) proposal.Candidates.Add(new Map {{"itemId",part["id"]},{"itemNumber",part["itemNumber"]},{"designId",part["designId"]},{"reasons",hits}});
             }
-            if(proposal.Candidates.Count>1) reasons.Add("Несколько возможных Parts");
+            proposal.TargetDesign=design.S("id");
+            proposal.DocumentKey=row.S("DocumentKey");
+            proposal.Hash=file.S("FileSha256");
+            proposal.BaseReason=String.Join(", ",reasons);
             foreach(string reason in reasons.Where(x=>x!="Разный состав одного исполнения")) conflicts.Add(new {key=group.Key,reason});
             proposal.Reason=String.Join(", ",reasons);
             proposal.Status=proposal.Candidates.Count>0?"Кандидаты":"Без сопоставления";

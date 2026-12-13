@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms;
 using System.Threading.Tasks;
 using Map = System.Collections.Generic.Dictionary<string, object>;
@@ -31,27 +32,19 @@ internal sealed partial class Bridge
         var auth=new FlowLayoutPanel {Dock=DockStyle.Top,AutoSize=true};
         auth.Controls.AddRange(new Control[]{new Label{Text="PLM",AutoSize=true},address,new Label{Text="Пользователь",AutoSize=true},
             username,new Label{Text="Пароль",AutoSize=true},password,login,connection});
-        buttons.Controls.AddRange(new Control[]{new Label{Text="Design",AutoSize=true},designs,prepare});
+        buttons.Controls.AddRange(new Control[]{new Label{Text="Design по умолчанию",AutoSize=true},designs,prepare});
         var cad=new TabPage("Дерево CAD");
         cad.Controls.AddRange(new Control[]{tree,errors,status});
         var page=new TabPage("План импорта");
         var tools=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true};
-        tools.Controls.Add(export);
-        foreach(string title in new[]{"Обозначение","Наименование","Тип","Исполнение","Физический файл","Действие","Сопоставление","Конфликт / причина"})
-            grid.Columns.Add(title,title);
+        SetupReview(tools);
         page.Controls.AddRange(new Control[]{grid,detail,totals,tools});
-        grid.SelectionChanged+=delegate{
-            detail.Clear();
-            if(grid.CurrentRow==null)return;
-            var proposal=grid.CurrentRow.Tag as Proposal;
-            if(proposal!=null) detail.Text=proposal.Reason + Environment.NewLine + "Кандидаты PLM: " + Data.Json().Serialize(proposal.Candidates);
-        };
         tabs.TabPages.Add(cad);
         tabs.TabPages.Add(page);
         Controls.AddRange(new Control[]{tabs,buttons,auth});
         address.TextChanged+=delegate{Disconnect();};
         username.TextChanged+=delegate{Disconnect();};
-        designs.SelectedIndexChanged+=delegate{ClearPlan();};
+        designs.SelectedIndexChanged+=delegate{UpdateActions();};
         login.Click+=async delegate{await Connect();};
         prepare.Click+=async delegate{await Prepare();};
         export.Click+=delegate{ExportPlan();};
@@ -86,26 +79,43 @@ internal sealed partial class Bridge
         finally{secret=null;SetBusy(false);}
     }
     async Task Prepare(){
-        ClearPlan();SetBusy(true);
+        var previous=plan;
+        SetBusy(true);
         var choice=(Choice)designs.SelectedItem;
         string url=address.Text, snapshot=json;
         connection.Text="Чтение каталога…";
         try {
-            plan=await Task.Run(()=>Planner.Create(Data.Json().Deserialize<Map>(snapshot),url,choice.Design,api.Catalog(choice.Design.S("id"))));
-            foreach(var row in (List<Proposal>)plan["parts"])
-                grid.Rows[grid.Rows.Add(row.Marking,row.Name,row.Type,row.Embodiment,row.File,row.Action,row.Status,row.Reason)].Tag=row;
-            foreach(var context in (List<object>)plan["localContext"]) {
-                var entry=Data.Json().Deserialize<Map>(Data.Json().Serialize(context));
-                var component=(Map)entry["occurrence"];
-                grid.Rows.Add(component.S("Marking"),component.S("Name"),component.S("DocumentKind"),component.S("EmbodimentIndex"),
-                    component.S("FileName"),"Сохранить в контексте","Хозяин: " + entry.S("ownerPosition"),component.S("PartsReadError"));
-            }
-            var counts=Data.Json().Deserialize<Map>(Data.Json().Serialize(plan["counts"]));
-            totals.Text=String.Format("Parts: {0}   Связей BOM: {1}   Файлов: {2}   Исполнений: {3}   Локальных вхождений: {4}   Конфликтов: {5}",
-                counts["parts"],counts["bom"],counts["files"],counts["embodiments"],counts["local"],counts["conflicts"]);
+            var available=designs.Items.Cast<Choice>().Select(x=>x.Design).ToList();
+            var next=await Task.Run(()=>{
+                var cad=Data.Json().Deserialize<Map>(snapshot);
+                var catalog=new List<Map>();
+                foreach(var d in available) {
+                    var batch=api.Catalog(d.S("id"));
+                    foreach(var part in batch){part["designId"]=d["id"];part["designName"]=d["name"];}
+                    catalog.AddRange(batch);
+                }
+                var hashes=cad.Rows("Documents").Select(x=>x.S("FileSha256")).Where(x=>x.Length==64)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                string coverage;
+                var matches=api.HashMatches(hashes,catalog,out coverage);
+                var result=Planner.Create(cad,url,choice.Design,catalog);
+                result["schema"]="abelle.cad-import.plan/2";
+                result["availableDesigns"]=available;
+                result["hashCoverage"]=coverage+" Записи без сохранённого хеша не сопоставляются.";
+                result["hashMatches"]=matches;
+                result["physicalDocuments"]=result["filesForUpload"];
+                result["structuralConflicts"]=result["conflicts"];
+                result["counts"]=Data.Json().Deserialize<Map>(Data.Json().Serialize(result["counts"]));
+                var lookup=matches.ToLookup(x=>x.S("fileHash"),StringComparer.OrdinalIgnoreCase);
+                foreach(var part in (List<Proposal>)result["parts"])part.Matches=lookup[part.Hash].ToList();
+                return result;
+            });
+            plan=next;
+            RestoreAssignments(previous,available);
+            RefreshReview();
             tabs.SelectedIndex=1;
             connection.Text="Подключено • "+choice;
-        } catch(Exception ex){ClearPlan();connection.Text="Ошибка чтения каталога";MessageBox.Show(this,ex.Message);}
+        } catch(Exception ex){plan=previous;connection.Text="Ошибка обновления каталога";MessageBox.Show(this,ex.Message);}
         finally{SetBusy(false);}
     }
     void ExportPlan(){

@@ -27,22 +27,22 @@ internal sealed class Cascadia
             throw new ArgumentException("Введите адрес HTTPS или локальный адрес HTTP.");
     }
 
-    Map Request(string path, Map login = null)
+    Map Request(string path, Map body = null)
     {
         var request = (HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/" + path));
         request.CookieContainer = cookies;
         request.AllowAutoRedirect = false;
         request.Proxy = origin.IsLoopback ? null : WebRequest.DefaultWebProxy;
-        if (login != null) {
+        if (body != null) {
             request.Method = "POST";
             request.ContentType = "application/json";
-            byte[] bytes = Encoding.UTF8.GetBytes(Data.Json().Serialize(login));
+            byte[] bytes = Encoding.UTF8.GetBytes(Data.Json().Serialize(body));
             using (var stream = request.GetRequestStream()) stream.Write(bytes,0,bytes.Length);
         }
-        using (var response = GetResponse(request, login != null))
+        using (var response = GetResponse(request, path == "auth/login"))
         using (var reader = new StreamReader(response.GetResponseStream())) {
             if (response.StatusCode != HttpStatusCode.OK) throw new IOException("HTTP " + (int)response.StatusCode);
-            if (login != null && origin.Scheme == "http" && origin.IsLoopback) {
+            if (path == "auth/login" && origin.Scheme == "http" && origin.IsLoopback) {
                 // Framework omits Secure cookies on HTTP localhost. Match browser
                 // loopback behavior within this fixed-origin, redirect-free session.
                 var session = response.Cookies["session"];
@@ -58,6 +58,7 @@ internal sealed class Cascadia
         catch (WebException ex) {
             using (var response = ex.Response as HttpWebResponse) {
                 if (response == null) throw;
+                if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException(request.RequestUri.AbsolutePath);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                     throw new IOException(signingIn
                         ? "Вход отклонён (401). Проверьте email учётной записи и пароль в Cascadia."
@@ -90,7 +91,8 @@ internal sealed class Cascadia
             var files = Request("items/" + Guid.Parse(part.S("id")) + "/files").Rows("files")
                 .Select(file => new Map {
                     {"id",file["id"]},{"originalFileName",file["originalFileName"]},{"fileHash",file["fileHash"]},
-                    {"itemId",part["id"]},{"fileVersion",file["fileVersion"]}
+                    {"itemId",part["id"]},{"fileVersion",file["fileVersion"]},{"fileSize",file["fileSize"]},
+                    {"fileName",file["fileName"]},{"isLatestVersion",file["isLatestVersion"]},{"branchId",file["branchId"]}
                 }).ToList();
             part["files"] = files;
             foreach (var file in files) {
@@ -100,4 +102,30 @@ internal sealed class Cascadia
         }
         return parts;
     }
-}
+    internal List<Map> HashMatches(List<string> hashes,List<Map> catalog,out string coverage) {
+        var matches=new List<Map>();
+        coverage="Пакетный поиск по сохранённым SHA-256 всех доступных версий";
+        try {
+            for(int i=0;i<hashes.Count;i+=1000)
+                matches.AddRange(Request("files/search-by-sha256",new Map{{"hashes",hashes.Skip(i).Take(1000).ToArray()}}).Rows("matches"));
+            return matches;
+        } catch(FileNotFoundException) {
+            coverage="Ограниченный поиск: версии доступных файлов текущих Parts перечисленных Designs. Для полного охвата обновите сервер.";
+        }
+        var wanted=new HashSet<string>(hashes,StringComparer.OrdinalIgnoreCase);
+        var seen=new HashSet<string>();
+        foreach(var part in catalog) foreach(var file in part.Rows("files")) {
+            foreach(var version in Request("files/"+Guid.Parse(file.S("id"))+"/versions").Rows("versions")) {
+                if(!seen.Add(version.S("id")))continue;
+                var record=version.S("id")==file.S("id") ? file :
+                    (Map)Request("files/"+Guid.Parse(version.S("id"))+"/metadata")["file"];
+                if(!wanted.Contains(record.S("fileHash")))continue;
+                matches.Add(new Map {{"versionId",record["id"]},{"fileName",record["fileName"]},
+                    {"originalFileName",record["originalFileName"]},{"fileHash",record["fileHash"]},
+                    {"fileSize",record["fileSize"]},{"fileVersion",version["fileVersion"]},{"isLatestVersion",version["isLatestVersion"]},
+                    {"branchId",record["branchId"]},{"itemId",part["id"]},{"itemNumber",part["itemNumber"]},{"itemType","Part"},
+                    {"name",part["name"]},{"currentItem",true},{"designId",part["designId"]},{"designName",part["designName"]}});
+            }
+        }
+        return matches;
+    }}

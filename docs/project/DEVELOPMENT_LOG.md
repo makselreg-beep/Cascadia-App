@@ -235,3 +235,5 @@ Branch: `feature/cad-checkin-sync`
 ## Earlier verified build baseline
 
 The owner previously ran the full production build and strict typecheck before the latest two small fixes. The full build has not yet been repeated on `cd5f0b4`; repeat it only if needed after focused validation or before deployment.
+
+2026-12-13 — bb76652 added the Windows Bridge, 5570364 corrected Framework collection handling. Build.ps1 passed via Windows PowerShell with process-scoped ExecutionPolicy Bypass. Initial live display exposed an ArrayList cast, and an initial reflection-based save check failed on a wrapped path argument. After correction the button handler, tree count, saved JSON schema and sample Get-FileHash comparison passed on a live assembly (1,203 nodes, 170/170 hashed, 125 local occurrences, no traversal or metadata errors). Existing connector snapshot also rendered 1,203 nodes.

@@ -10,3 +10,5 @@ Last reconciled: 2026-12-11
 6. **Manufacturing.** Run the existing PostgreSQL rollback and concurrency scenarios for instructions, operations, steps and Part attachments. Verify the edited instruction and downstream work-order flow before expanding production integration.
 
 Checkout generations, the group checkout implementation, the Parts UI, transactional Design transfer, shared BOM locking and migrations through 0020 are implemented. Implementation, isolated validation and live verification are tracked separately in [project state](PROJECT_STATE.md).
+
+2026-12-13 — Offline Windows assembly snapshot acquisition and JSON export complete (5570364). Next Bridge milestone is the workspace and stable PLM identity mapping described above.

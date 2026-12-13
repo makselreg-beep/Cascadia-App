@@ -110,3 +110,5 @@ The live stack uses database `cascadia`. No user Part was transferred during the
 Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.backup` and `docker-compose.override.yml` outside the checkpoint. Local credentials, environment settings and build artifacts stay outside Git.
 
 2026-12-13 — Windows client branch codex/abelle-cad-bridge-v01, implementation HEAD 5570364, local only, no Bridge PR. Built and verified live against KOMPAS v21 (1,203 occurrences, 170 hashed files, 125 local occurrences). See clients/AbelleCadBridge/README.md.
+
+2026-12-13 — codex/abelle-cad-bridge-v01 advanced locally from 85528e1 (server base 209a8b4), no Bridge PR. Windows Bridge v0.2 built. Live COM and local planning passed, anonymous Cascadia session endpoint responded. Authenticated Design comparison pending. See clients/AbelleCadBridge/README.md.

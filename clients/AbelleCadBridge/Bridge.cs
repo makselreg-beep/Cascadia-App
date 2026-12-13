@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-internal sealed class Bridge : Form
+internal sealed partial class Bridge : Form
 {
     readonly Button read = new Button { Text = "Прочитать сборку", AutoSize = true };
     readonly Button save = new Button { Text = "Сохранить JSON", AutoSize = true, Enabled = false };
@@ -19,15 +19,16 @@ internal sealed class Bridge : Form
     readonly TextBox errors = new TextBox { Dock = DockStyle.Bottom, Height = 95, Multiline = true,
         ReadOnly = true, ScrollBars = ScrollBars.Vertical };
     string json;
+    bool reading;
 
     internal Bridge()
     {
-        Text = "Abelle CAD Bridge v0.1";
+        Text = "Abelle CAD Bridge v0.2";
         Width = 960;
         Height = 690;
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
         buttons.Controls.AddRange(new Control[] { read, save });
-        Controls.AddRange(new Control[] { tree, errors, status, buttons });
+        SetupImport(buttons);
         status.Text = "Откройте сборку в КОМПАС-3D и нажмите «Прочитать сборку».";
         read.Click += delegate { ReadAssembly(); };
         save.Click += delegate { SaveSnapshot(); };
@@ -56,10 +57,12 @@ internal sealed class Bridge : Form
 
     void ReadAssembly()
     {
+        reading = true;
         read.Enabled = save.Enabled = false;
         tree.Nodes.Clear();
         errors.Clear();
         json = null;
+        ClearPlan();
         status.Text = "Чтение активной сборки и вычисление SHA-256…";
         var worker = new BackgroundWorker();
         worker.DoWork += delegate(object sender, DoWorkEventArgs e) { e.Result = CaptureAssembly(); };
@@ -72,7 +75,7 @@ internal sealed class Bridge : Form
             } catch (Exception ex) {
                 status.Text = "Не удалось прочитать сборку.";
                 errors.Text = ex.Message;
-            } finally { read.Enabled = true; }
+            } finally { reading = false; UpdateActions(); }
         };
         worker.RunWorkerAsync();
     }
@@ -115,6 +118,7 @@ internal sealed class Bridge : Form
         errors.Lines = messages.Count == 0 ? new string[] { "Ошибок чтения не зарегистрировано." } : messages.ToArray();
         json = data;
         save.Enabled = true;
+        UpdateActions();
     }
 
     void SaveSnapshot()
@@ -141,6 +145,3 @@ internal sealed class Bridge : Form
         Application.Run(new Bridge());
     }
 }
-
-
-

@@ -12,3 +12,5 @@ Last reconciled: 2026-12-11
 Checkout generations, the group checkout implementation, the Parts UI, transactional Design transfer, shared BOM locking and migrations through 0020 are implemented. Implementation, isolated validation and live verification are tracked separately in [project state](PROJECT_STATE.md).
 
 2026-12-13 — Offline Windows assembly snapshot acquisition and JSON export complete (5570364). Next Bridge milestone is the workspace and stable PLM identity mapping described above.
+
+2026-12-13 — Read-only Bridge import planning implemented from 85528e1. Complete interactive acceptance with the selected Design. Before any write workflow define persistent CAD document/embodiment-to-Part identity and confirmation semantics.

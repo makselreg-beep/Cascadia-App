@@ -87,7 +87,7 @@ internal sealed class Bridge : Form
         var messages = new List<string>();
         tree.BeginUpdate();
         try {
-            foreach (Map row in (object[])snapshot["Occurrences"]) {
+            foreach (Map row in (System.Collections.IEnumerable)snapshot["Occurrences"]) {
                 string pos = (string)row["Position"];
                 var node = new TreeNode(String.Format("{0}  {1}  {2}  [исп. {3}]{4}", pos, row["Marking"],
                     row["Name"], row["EmbodimentIndex"], Equals(row["DocumentKind"], "Local") ? "  (локальный)" : ""));
@@ -100,9 +100,9 @@ internal sealed class Bridge : Form
             }
             tree.Nodes[0].Expand();
         } finally { tree.EndUpdate(); }
-        foreach (Map error in (object[])snapshot["TraversalErrors"])
+        foreach (Map error in (System.Collections.IEnumerable)snapshot["TraversalErrors"])
             messages.Add(error["Position"] + " — " + error["Message"]);
-        foreach (Map doc in (object[])snapshot["Documents"])
+        foreach (Map doc in (System.Collections.IEnumerable)snapshot["Documents"])
             if (Equals(doc["DocumentKind"], "Physical") && !Equals(doc["FileMetadataStatus"], "hashed"))
                 messages.Add(doc["FileName"] + " — " + doc["FileMetadataStatus"] + " " + doc["FileMetadataError"]);
         var stats = (Map)snapshot["Statistics"];
@@ -141,5 +141,6 @@ internal sealed class Bridge : Form
         Application.Run(new Bridge());
     }
 }
+
 
 

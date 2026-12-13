@@ -39,15 +39,36 @@ internal sealed class Cascadia
             byte[] bytes = Encoding.UTF8.GetBytes(Data.Json().Serialize(login));
             using (var stream = request.GetRequestStream()) stream.Write(bytes,0,bytes.Length);
         }
-        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var response = GetResponse(request, login != null))
         using (var reader = new StreamReader(response.GetResponseStream())) {
             if (response.StatusCode != HttpStatusCode.OK) throw new IOException("HTTP " + (int)response.StatusCode);
+            if (login != null && origin.Scheme == "http" && origin.IsLoopback) {
+                // Framework omits Secure cookies on HTTP localhost. Match browser
+                // loopback behavior within this fixed-origin, redirect-free session.
+                var session = response.Cookies["session"];
+                if (session != null && session.Secure && cookies.GetCookies(request.RequestUri)["session"] == null)
+                    cookies.Add(origin, new Cookie("session", session.Value, "/") { HttpOnly = true });
+            }
             return (Map)Data.Json().Deserialize<Map>(reader.ReadToEnd())["data"];
         }
     }
 
+    static HttpWebResponse GetResponse(HttpWebRequest request, bool signingIn) {
+        try { return (HttpWebResponse)request.GetResponse(); }
+        catch (WebException ex) {
+            using (var response = ex.Response as HttpWebResponse) {
+                if (response == null) throw;
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
+                    throw new IOException(signingIn
+                        ? "Вход отклонён (401). Проверьте email учётной записи и пароль в Cascadia."
+                        : "Сервер не принял сеанс при чтении " + request.RequestUri.AbsolutePath + " (401). Подключитесь снова.");
+                throw new IOException(request.Method + " " + request.RequestUri.AbsolutePath + " — HTTP " + (int)response.StatusCode);
+            }
+        }
+    }
+
     internal void Login(string username,string password) {
-        Request("auth/login",new Map { {"username",username},{"password",password} });
+        Request("auth/login",new Map { {"username",username.Trim()},{"password",password} });
     }
 
     List<Map> Pages(string route,string field) {

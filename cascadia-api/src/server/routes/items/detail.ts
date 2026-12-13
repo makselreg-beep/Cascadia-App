@@ -2,16 +2,24 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { Hono } from 'hono'
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import {
   makeCodeSchema,
   optionConditionSchema,
 } from '@cascadia/commons/types/variants'
 import { relationshipMetadataSchema } from '@cascadia/commons/items/relationships/metadata'
 import { tagged } from '../../adapter'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+  recordCheckoutRelease,
+  releasedCheckout,
+} from '@/services/checkout-locks'
 import { requirePermission } from '@/auth/server'
-import { NotFoundError, PermissionDeniedError } from '@/errors'
+import { ConflictError, NotFoundError, PermissionDeniedError } from '@/errors'
 import { moduleHiddenItemIds } from '@/modules/visibility'
 import { ItemService } from '@/items/services/ItemService'
 import { getResourceType } from '@/items/item-type-resources'
@@ -19,14 +27,20 @@ import { getTypeHandler } from '@/items/type-handlers'
 import { ItemRelationshipService } from '@/items/services/ItemRelationshipService'
 import { ImpactAssessmentService } from '@/items/services/ImpactAssessmentService'
 import { isSuspectable, suspectFields } from '@/items/trace-affirmation'
-import { BranchService } from '@/services/BranchService'
+import { CommitService } from '@/services/CommitService'
+import { DesignService } from '@/services/DesignService'
 import { VersionResolver } from '@/services/VersionResolver'
 import {
   ImpactAnalysisService,
   impactAnalysisRequestSchema,
 } from '@/services/ImpactAnalysisService'
 import { apiHandler, created } from '@/api/handler'
-import { requireItemAccess, requireItemsAccess } from '@/auth/access'
+import {
+  requireBranchAccess,
+  requireDesignAccess,
+  requireItemAccess,
+  requireItemsAccess,
+} from '@/auth/access'
 import {
   calculateLockDuration,
   createLockedStatus,
@@ -62,6 +76,7 @@ const app = new Hono()
 const lockBodySchema = z
   .object({
     force: z.boolean().optional(),
+    generation: checkoutGenerationSchema.optional(),
   })
   .optional()
 
@@ -182,8 +197,14 @@ app.get(
       // Build version context (if not already set by released=true above)
       if (!context) {
         if (commitId) {
+          const commit = await CommitService.getById(commitId)
+          if (!commit) throw new NotFoundError('Commit', commitId)
+          await requireDesignAccess(user.id, commit.designId)
           context = { type: 'commit', commitId }
         } else if (tagId) {
+          const tag = await DesignService.getTag(tagId)
+          if (!tag) throw new NotFoundError('Tag', tagId)
+          await requireDesignAccess(user.id, tag.designId)
           context = { type: 'tag', tagId }
         } else if (branchId) {
           context = { type: 'branch', branchId }
@@ -354,34 +375,35 @@ app.get(
         return { history: [] }
       }
 
-      // Resolve the version context to a commit ID
+      // An explicit history context belongs to its commit/branch's Design.
+      let historyDesignId = item.designId
       let untilCommitId: string | undefined
       if (commitId) {
-        untilCommitId = commitId
+        const commit = await CommitService.getById(commitId)
+        if (!commit) throw new NotFoundError('Commit', commitId)
+        historyDesignId = commit.designId
+        untilCommitId = commit.id
       } else if (tagId) {
-        // Get the commit ID from the tag
-        const { tags } = await import('@/db/schema')
-        const [tag] = await db
-          .select({ commitId: tags.commitId })
-          .from(tags)
-          .where(eq(tags.id, tagId))
+        const tag = await DesignService.getTag(tagId)
         if (!tag) throw new NotFoundError('Tag', tagId)
+        historyDesignId = tag.designId
         untilCommitId = tag.commitId
       } else if (branchId) {
-        // Get the head commit ID from the branch
-        const branch = await BranchService.getById(branchId)
-        if (branch?.headCommitId) {
-          untilCommitId = branch.headCommitId
-        }
+        const { branch } = await requireBranchAccess(user.id, branchId)
+        historyDesignId = branch.designId
+        untilCommitId = branch.headCommitId ?? undefined
+      }
+      if (historyDesignId !== item.designId) {
+        await requireDesignAccess(user.id, historyDesignId)
       }
 
       // designId and masterId are guaranteed to be non-null at this point (checked above)
       const history = await ItemService.getHistory(
         item.masterId,
-        item.designId,
+        historyDesignId,
         {
           untilCommitId,
-          branchId: branchId || undefined,
+          branchId: !commitId && !tagId ? branchId || undefined : undefined,
         },
       )
 
@@ -560,17 +582,18 @@ app.post(
               message: 'Item already locked by you',
               lockedBy: userId,
               lockedAt: item.lockedAt,
+              generation: item.lockGeneration,
             }
           }
 
           // If locked by another user and not forcing, return conflict
           if (!force) {
-            const { ConflictError } = await import('@/errors')
             throw new ConflictError('Item is already locked by another user')
           }
 
           // Stealing another user's lock is an admin override
           await requirePermission(request, 'system', 'manage')
+          assertCheckoutGeneration(item.lockGeneration, body.generation)
         }
 
         // Lock the item
@@ -579,18 +602,32 @@ app.post(
           .set({
             lockedBy: userId,
             lockedAt: new Date(),
+            lockGeneration: nextCheckoutGeneration,
             modifiedBy: userId,
             modifiedAt: new Date(),
           })
-          .where(eq(items.id, id))
+          .where(
+            and(
+              eq(items.id, id),
+              checkoutFence(items.lockGeneration, item.lockGeneration),
+              item.lockedBy === null
+                ? isNull(items.lockedBy)
+                : eq(items.lockedBy, item.lockedBy),
+            ),
+          )
           .returning()
         const updated = updateResult.at(0)
+        if (!updated)
+          throw new ConflictError(
+            'Item lock generation changed before acquisition',
+          )
 
         return {
           success: true,
           message: 'Item locked successfully',
-          lockedBy: updated?.lockedBy,
-          lockedAt: updated?.lockedAt,
+          lockedBy: updated.lockedBy,
+          generation: updated.lockGeneration,
+          lockedAt: updated.lockedAt,
         }
       },
     ),
@@ -943,6 +980,13 @@ app.post(
         const userId = user.id
 
         const force = body?.force === true
+        if (
+          await db.transaction((tx) =>
+            releasedCheckout(tx, id, userId, 'item-unlock', body?.generation),
+          )
+        ) {
+          return { success: true, message: 'Item unlocked successfully' }
+        }
 
         // Get current item
         const result = await db
@@ -957,7 +1001,8 @@ app.post(
         }
 
         // Check if item is locked
-        if (!item.lockedBy) {
+        const lockedBy = item.lockedBy
+        if (!lockedBy) {
           return {
             success: true,
             message: 'Item is not locked',
@@ -965,7 +1010,7 @@ app.post(
         }
 
         // Check if locked by current user or force unlock
-        if (item.lockedBy !== userId) {
+        if (lockedBy !== userId) {
           if (!force) {
             throw new PermissionDeniedError('item', 'unlock')
           }
@@ -984,16 +1029,48 @@ app.post(
         }
 
         // Unlock the item
-        await db
-          .update(items)
-          .set({
-            lockedBy: null,
-            lockedAt: null,
-            modifiedBy: userId,
-            modifiedAt: new Date(),
-          })
-          .where(eq(items.id, id))
+        await db.transaction(async (tx) => {
+          const [released] = await tx
+            .update(items)
+            .set({
+              lockedBy: null,
+              lockedAt: null,
+              lockGeneration: null,
+              modifiedBy: userId,
+              modifiedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(items.id, id),
+                eq(items.lockedBy, lockedBy),
+                checkoutFence(items.lockGeneration, body?.generation),
+              ),
+            )
+            .returning({ id: items.id })
 
+          if (!released) {
+            if (
+              await releasedCheckout(
+                tx,
+                id,
+                userId,
+                'item-unlock',
+                body?.generation,
+              )
+            )
+              return
+            throw new ConflictError(
+              'Item lock generation changed or is missing',
+            )
+          }
+          await recordCheckoutRelease(
+            tx,
+            id,
+            userId,
+            'item-unlock',
+            body?.generation ?? null,
+          )
+        })
         return {
           success: true,
           message: 'Item unlocked successfully',

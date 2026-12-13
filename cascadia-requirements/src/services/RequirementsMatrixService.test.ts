@@ -270,12 +270,13 @@ describe('RequirementsMatrixService', () => {
       baseItemId: item.id,
       changeType: null,
     })
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: item.masterId, branchId: branch.id },
       user.id,
     )
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: branch.id,
         itemId: item.id,
         changes: { name: 'Revised on the ECO branch' },

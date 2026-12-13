@@ -135,13 +135,14 @@ describe('ChangeOrderMergeService — releases under real concurrency', () => {
     const branchId = link.at(0)?.branchId
     if (!branchId) throw new Error('ECO branch missing')
 
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { branchId, itemMasterId: part.masterId! },
       user.id,
     )
     const editedName = `Contended Part edited by ${label}`
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId,
         itemId: part.id!,
         changes: { name: editedName },

@@ -1,0 +1,237 @@
+# Development log
+
+This is a concise chronological record of work that has been verified. Newest entries go first.
+
+## 2026-12-11 — PR 2 checkpoint and handover
+
+- Fetched the fork and verified fast-forward history from the published PR 1 checkpoint through the existing PR 2 fencing commit. Consolidated the pending implementation, tests, migration and generated API contract with the project handover.
+- Verified health of app, jobs worker, PostgreSQL and RabbitMQ. Home, Parts and health returned HTTP 200. Read-only inspection confirmed the cascadia database, migration 0020 journal timestamp, and historical File Version placement table.
+- Kept the existing local agent files, environment backup and Compose override outside the checkpoint. This handover made no deployment or database changes.
+
+## 2026-12-11 - Cross-Design BOM
+
+- Enabled BOM and Child Part across Designs, including Library in either direction. The picker searches Parts across accessible Designs. Cycle validation follows both edge types.
+- Move to Design retains the same incoming and outgoing BOM edges and updates explicit Design references for moved endpoints in the transfer transaction.
+- Isolated PostgreSQL verified cross-Design Child Part creation and edit, cycle rejection, transfer with both edge directions, and rollback on file placement failure. API and Web typechecks, picker tests, and BOM checkout planner tests passed.
+- Deployed the working-tree build as cascadia-plm3-app:cross-design-bom-20261211 at localhost:3100. HTTP checks and the served picker asset passed. Worker, PostgreSQL, RabbitMQ and persistent mounts were preserved. No migration or live Part transfer was run.
+
+## 2026-12-11 — Move to Design deployment
+
+- Applied 0020 with the Compose app migration runner to the existing cascadia database. Verified one journal entry, placement table columns and constraints, and an unchanged vault_files fingerprint.
+- Built from the working tree and updated only app to cascadia-plm3-app:move-final-20261211. Main, Parts and health returned HTTP 200. PostgreSQL, RabbitMQ and the worker kept their containers and mounts.
+- Chrome confirmed the Design selector and an actual HTTP 409 refusal for PN-000001 with an active checkout. The Part stayed in STD-LIB and the checkout remained held. No Part transfer was performed.
+
+## 2026-12-11 — Move to Design launch validation
+
+- Migration 0020 adds one table. The preceding 98 Drizzle table definitions are unchanged. On isolated PostgreSQL, two vault versions inserted under schema 0019 matched byte for byte as database rows after migration and rerun. Drizzle recorded one 0020 entry.
+- The authenticated Parts POST exercised the actual transfer and preserved identity, File Versions, BOM, CAD links and paired commit history. Three service cases passed for active-checkout refusal and rollback after file-placement or destination-commit failure. The working database was not accessed.
+
+## 2026-12-11 — Preserve File Version placement across Design transfer
+
+- The transfer records original placement per File Version at the source exit commit and reassigns source-main files to destination main in the same transaction. IDs, vault paths and branch-neutral files are retained.
+- File and CAD file listing APIs can resolve the source placement by branch, commit or tag. The 0020 migration was generated and was not applied. Working-branch-only files still block transfer.
+- Two focused PostgreSQL tests passed using a disposable database initialized from the schema. The tests cover historical and destination reads and rollback after placement writes. API typecheck and git diff --check passed.
+
+## 2026-12-11 — Transactional Part transfer
+
+- The existing Move to Design API delegates to DesignTransferService. It validates and locks the plan, records paired source and destination commits, and preserves item, file, BOM and CAD link IDs for eligible transfers. Thread caches are invalidated after commit.
+- Three isolated PostgreSQL cases passed for preservation, active-lock refusal and rollback between history writes. Branch-scoped files, protected or released work, unresolved branch activity and transfers across Programs remain restricted.
+
+## 2026-12-11 — Separate historical and current Part Design membership
+
+- Commit and tag membership follows the Design of reachable commits. Main and branch lists also verify current ownership. An explicit removal suppresses the legacy fallback for that master.
+- Two focused integration cases cover historical membership, tags, live lists and explicit removal on isolated PostgreSQL. The working database was not used.
+
+## 2026-12-11 — Explain Move to Design refusals
+
+- The running API recorded HTTP 409 for PN-000003. Read-only PostgreSQL checks found inactive main tracking, two vault file records, three item-version history entries and a Child Part relationship. No active checkout was present.
+- The move service now reports the detected blockers individually. The dialog shows live progress and a visible error panel with the server message. Five focused Web tests cover success, refusal and pending feedback.
+
+## 2026-12-11 — Move to Design on the Part card
+
+- Added a main-context action that uses the shared Design picker and confirms the source and destination before posting the transfer. A successful transfer refreshes the Part card and Parts grid. Server refusals stay visible in the dialog.
+- Four focused Web tests cover confirmation, the request body, cache refresh and the messages for access, stale-source and dependency refusals.
+
+## 2026-12-11 — Move an untracked Part to another Design
+
+- Added a fenced transactional Parts API action that preserves both item IDs. It permits current, unreleased parts without recorded dependencies or commit history and records the addition in the destination main branch.
+- Added PostgreSQL integration cases for identity and commit history, lock and stale-source rejection, destination access and unchanged state on refusal. These cases require PostgreSQL and were not run.
+
+## 2026-12-11 — Checkout Design consistency
+
+- Checkout acquisition locks the resolved item version for share and checks its Design against the locked branch before creating a claim or publishing its event. This closes the stale base-version window for a future Part Design transfer.
+- Passed 13 focused offline tests, the API typecheck and git diff --check. PostgreSQL was not used.
+
+## 2026-12-11 — Part Design transfer feasibility
+
+- Paused implementation before adding a write endpoint. Historical commit reads filter by the item's current Design, and single-item checkout resolves its base version before opening the claim transaction. A safe transfer needs a history strategy and a claim-time check of the base item's Design.
+
+## 2026-12-11 — Parts list Design and checkout status
+
+- Added linked Design names with sort and filter in the general Parts grid, plus server-backed checkout badges loaded in one request per page. The read endpoint omits fencing generations and checkout owner IDs.
+- Two focused Web tests cover all four badge labels and the batched request. Web and API typechecks and OpenAPI checks passed.
+- Deployed the app to localhost:3100. Browser verification confirmed Design links and live Available, Checked out by you and Library statuses. PostgreSQL, RabbitMQ and the worker retained their containers and mounts.
+
+## 2026-12-10 — Assembly checkout from the Part detail card
+
+- The Checkout menu offers assembly and single-part modes. Both reuse the existing working-branch picker when direct checkout is unavailable.
+- Assembly checkout stores each new generation under the returned item version and branch, preserves already-held generations, and refreshes the affected views through the shared query cache. The result shows acquired, already held and Library counts with links for the excluded components.
+- A 423 conflict shows the server's component label and includes the current holder when the regular checkout-status endpoint allows that read.
+- Passed 17 focused Web tests across mode selection, branch selection, request and conflict handling, token isolation, status invalidation and the result dialog. Web typecheck, scoped ESLint, Prettier and `git diff --check` passed.
+
+## 2026-12-10 — Assembly checkout HTTP API
+
+- Added `POST /api/v1/items/checkout-assembly` for atomic BOM checkout. The response lists unique Library components separately, returns generations only for new claims, and identifies a locked component in a 423 error when available.
+- The route requires Parts update permission plus root and branch access. The existing single-item checkout route and wire format remain available.
+- Passed 38 offline tests, including nine HTTP tests, plus API typecheck, scoped ESLint and `git diff --check`. Regenerated and checked the OpenAPI snapshot and client types.
+
+## 2026-12-10 — Atomic recursive assembly checkout
+
+- Added `BomCheckoutService.checkoutAssembly` with a SERIALIZABLE plan, branch and BOM locks, policy checks, working copies, ECO registration, fenced claims and events. It preserves earlier claims and only invalidates the thread cache after commit.
+- BOM writers advance the parent row's MVCC version without changing modification metadata. A concurrent writer invalidates the checkout snapshot, so a retry recomputes the full plan before claiming any item.
+- Passed 29 focused offline tests, API typecheck, scoped ESLint and `git diff --check`. PostgreSQL cases for overlapping assemblies, single versus group checkout, snapshot invalidation, and rollback of new claims, working copies and ECO history remain unrun.
+
+## 2026-12-10 — Shared BOM write serialization
+
+- BOM writers lock exact parent item-version rows with `lockBomParents(tx, ids)`. This covers direct and batch edits, working copies, ECO release, usage and Design copying, MBOM derivation, demo seeding and item deletions that cascade to BOM lines.
+- Passed 20 focused offline tests, the API typecheck, scoped ESLint and `git diff --check`. PostgreSQL concurrency cases cover same-parent contention, independent parents and rollback and remain unrun.
+
+## 2026-12-10 — Transactional working-copy creation
+
+- Added `ensureRevisionWorkingCopyInTx` for the working revision, typed data, relationships, file metadata, branch tracking, ECO registration and history. The single-item wrapper invalidates the thread cache after commit.
+- Passed 18 focused offline tests, the API typecheck, scoped ESLint and `git diff --check`. The PostgreSQL integration case for rollback and single-item checkout was left unrun.
+
+## 2026-12-10 — Transactional checkout acquisition
+
+- Single-item checkout now delegates its fenced claim and checkout event to `acquireCheckoutInTx`. The primitive uses the caller's transaction and reports new and already-held claims separately. Repeating a held claim preserves its generation and emits no event.
+- Added offline acquisition tests and a PostgreSQL integration test for rollback of the claim and event. The integration test was left unrun.
+
+## 2026-12-10 — Atomic BOM checkout design audit
+
+- Existing item and batch checkout commit working-copy creation and lock acquisition separately. The proposed BOM checkout uses one transaction for the validated BOM snapshot, working copies, fenced claims, ECO registration, history and domain events.
+- Existing same-user claims keep their generations. A conflict rolls back the entire transaction. Cache invalidation must be deferred until commit, and freezing BOM membership through commit requires coordination with BOM writers.
+
+## 2026-12-10 — Server-side BOM checkout planning
+
+- Added a read-only planner that resolves the working BOM through `VersionResolver`, preserves all BOM lines and metadata, and rejects cycles, inaccessible items, missing working versions and read errors.
+- Checkout candidates are unique per branch and item master. Library components remain in the BOM tree and are excluded from the candidates. Purchase components remain eligible. External Designs resolve through their own main branches.
+- Ten focused offline unit tests passed. The planner does not acquire locks and must be revalidated when a group checkout is implemented.
+
+## 2026-12-10 — Standalone Checkout and Check-in on Part detail
+
+- The Part toolbar exposes Checkout, Check-in and the lock holder using the existing branch-aware edit lock and checkout dialog. Checkouts on protected main still use a selected writable branch.
+- A confirmed checkout generation is retained across page refresh and scoped to its item and branch. A delayed checkout response from a previous branch cannot replace the active branch's token. Server refusals are shown before any success state.
+- Seven focused offline tests, the Web typecheck, scoped ESLint, Prettier and `git diff --check` passed.
+- The earlier local deployment of checkpoint `6e8e39ada08cb816662281b168aad51d07671f7f` applied and verified migrations 0017–0019. The new toolbar changes have not been deployed.
+
+## 2026-12-10 — Manufacturing part attachment checkout fencing
+
+- POST, PATCH and DELETE use the shared checkout transaction and validate the instruction and target part. Output promotion and the instruction's design update commit together. Duplicate POST requests preserve the existing attachment.
+- The panel retains its edit session's generation. The detail page also retains the branch used to acquire checkout so it can release it after an output part moves the instruction to another design. DELETE accepts the part ID in either the query or JSON body.
+- Passed 31 offline route and editor tests, the Manufacturing typecheck, scoped ESLint, Prettier and `git diff --check`. Regenerated OpenAPI and client types for DELETE's optional query and body. The PostgreSQL rollback scenario for output promotion was added and was not run.
+
+## 2026-12-10 — Manufacturing step checkout fencing
+
+- The four step mutations reuse the operation transaction guard. Step creation and update verify the operation belongs to the instruction, and creation validates before shifting positions. Step deletion and renumbering share a transaction.
+- The editor retains the session-bound submit callback with each queued edit, and the request carries the generation as a mutation argument. All 22 offline tests, the Manufacturing typecheck, scoped ESLint and `git diff --check` passed. PostgreSQL rollback regressions for step deletion and reorder were added and were not run.
+
+## 2026-12-10 — Manufacturing operation checkout fencing
+
+- The four operation mutation routes share a transaction that locks the branch, verifies the instruction version and original checkout generation, and scopes operation writes to that instruction. Deletion, clearing step references through the foreign key and renumbering commit together.
+- Both operation editors send the generation captured by the existing edit session. Nine offline route regressions, the Manufacturing typecheck, scoped ESLint, Prettier and `git diff --check` passed. The PostgreSQL integration scenario injects failures before commit to verify reorder and deletion rollback. It was not run.
+
+## 2026-12-10 — Manufacturing checkout audit
+
+- The eight operation and step mutations and three part attachment mutations check editability before writing. They neither compare the checkout generation nor hold the checkout row through the write. Attachment promotion also updates the instruction's design.
+- StepEditor sends queued edits and unmount flushes through the latest update callback. The fix must capture the generation with each queued edit so a later editing session cannot supply its token. Step insertion can shift order before validating the operation, and step update does not check that the supplied operation belongs to the same instruction.
+
+## 2026-12-10 — Block diagram port checkout generation
+
+- Diagram dialogs capture the acquired generation per element and branch. Port writes use the captured header, and a missing required generation blocks the dialog before any port write.
+- Connecting elements or attaching an interface through new ports creates the ports through the fenced endpoints first, then submits their IDs to the existing interface API. Retrying from the same dialog reuses the created port IDs. Port creation and interface linking are separate requests, so a failed link can leave ports behind.
+- Twelve offline tests passed across the diagram port writes, the detail panel and the edit-lock hook. The System Architecture typecheck, scoped ESLint and `git diff --check` passed.
+
+## 2026-12-10 — System Element port editor checkout generation
+
+- The detail-page port editor captures the active branch and the originally acquired generation when opening a dialog. It sends that generation on POST, PUT and DELETE and blocks protected writes without a captured token. Writes that do not require checkout remain available.
+- Six port-editor tests and the edit-lock polling regression passed offline. The block diagram and inline port creation from interface connections are separate callers.
+
+## 2026-12-10 — System Architecture port write fencing
+
+- Port POST, PUT and DELETE forward the caller's checkout generation to the existing item write guard. Branch working-copy resolution is unchanged.
+- Six offline HTTP tests, the System Architecture typecheck, scoped ESLint and formatting checks passed. The PostgreSQL integration scenario covers valid, missing and stale generations, branch isolation and writes permitted without a checkout. It still needs the agreed test target. Port editors and inline port creation from interface connections still need to forward their tokens.
+
+## 2026-12-10 — PR 2 fencing review and regression updates
+
+- Bound ordinary file checkout to the authorized item and branch inside the locking transaction. Made soft deletion conditional on the file remaining unlocked and in the same scope.
+- Guarded physical item deletion and removal of branch tracking against protected locks. Routed ECO conflict-skip cleanup through the shared branch release operation and guarded the merge deletion arm against an active main checkout.
+- Passed per-item generations through batch save and delete. Regenerated the OpenAPI snapshot and browser types. Updated existing checkout, merge, conflict, vault and Requirements test callers to retain the generation returned on acquisition.
+- Re-ran the offline CAD and browser hook suites. All 32 tests passed. The PostgreSQL-backed tests and migration 0019 still require an agreed test target.
+- The repository typecheck passed across all projects. Scoped ESLint and `git diff --check` passed. The direct Requirements compiler invocation lacks the router augmentation supplied by the repository check.
+- The vault race suite now also covers force-unlock against transfer to a new owner and runs the expiry sweep alongside renew and reacquire.
+
+## 2026-12-10 — PR 2 recovery review
+
+- Reconciled the existing worktree against `6e60ab09afe832a2b3e9b08d565b422dd13efc9d`. The patch contained 59 modified tracked files and six new PR files. Preserved local configuration and the saved agent instructions.
+- Confirmed the earlier offline results of 31 CAD tests and one UI hook test. The interrupted lint run reported two shadowed names in `useEditLock`. The final cross-project check and PostgreSQL race verification were still outstanding.
+- Identified checkout transitions through ordinary file deletion, removal of item tracking and the ECO conflict-skip fallback for follow-up.
+
+## 2026-12-10 — P0 checkout fencing implementation
+
+- A. Generated migration `0019_checkout_generations` and its Drizzle snapshot offline. It adds a bigint sequence, lock generations, a file checkout deadline, CAD attempt fields and release receipts. Active locks receive generations during migration. Existing CAD sessions do not receive one.
+- B–D. Added common generation predicates and receipt helpers. Branch checkout/save/cancel, vault checkout/renew/check-in/force-unlock, and direct item lock routes use generation checks. System branch release and workspace adoption invalidate the previous fence.
+- E. CAD reserves a session by checkout generation and fences writes by both the root checkout and finalize attempt. Temporary objects for competing writes use separate keys. Cleanup uses the stored file generation when releasing a session-owned checkout.
+- F. Checkout responses supply decimal strings. Item edit and vault UI send the originally acquired generation. Status polling does not update it.
+- G. Added regression tests for stale release, renew and force-unlock, expiry, workspace transfer, UI token retention and competing CAD sessions. An initial offline check passed 31 CAD tests and API/web typechecks. Database-backed tests and migration application were not run.
+
+## 2026-12-10 — CAD Check-in P0 protective restrictions
+
+- On `feature/cad-checkin-sync`, blocked CAD Check-in on `main` and disabled CAD-driven BOM writes, including replacement plans from older sessions. The manifest accepts explicit `leaf`, `assembly_partial`, and `assembly_complete` states. A partial or leaf parent is outside its own BOM comparison scope. Any detected change for a complete or legacy comparison scope returns a conflict.
+- Bound tombstones to the current item row, session branch and exact latest file version. The conditional soft-delete, file event, audit entry and CAD Commit share the final PostgreSQL transaction. No storage delete is performed for a tombstone.
+- Added regressions for branch restrictions, manifest completeness, legacy finalize, tombstone scope and conditional deletion. The two commons CAD suites and the mocked service suite passed (30 tests) with a temporary Vitest configuration without database hooks. Scoped ESLint, Prettier and `git diff --check` passed. The new PostgreSQL race test requires a separately authorized test target and was not run.
+- `npm run typecheck` passed for all projects. The final API patch also passed a focused `tsc --noEmit -p cascadia-api/tsconfig.json`.
+- This change needs no migration. Checkout generations, shared BOM writer serialization, and recovery of partial file publication remain follow-up work.
+
+## 2026-12-09 — Persistent project handover added
+
+- Added root `AGENTS.md` for Codex/AI agent operating rules.
+- Added `docs/project/` with project state, architecture, accepted decisions, development log, TODO, and deployment status.
+- Updated Draft PR #1 to include the handover entry point and accurately state validation status.
+- Latest docs commit at this reconciliation: `a6d0870996e89cf87b46bde657d6e5d9ad0a4f21` (the project-state file update follows in the next commit).
+
+## 2026-12-09 — CAD Check-in server implementation and handover
+
+Repository: `makselreg-beep/Cascadia-App`  
+Branch: `feature/cad-checkin-sync`
+
+### Existing implementation found on branch
+
+- Added persistent `cad_checkin_sessions` and `cad_checkin_uploads` tables through migrations 0017 and 0018.
+- Added authenticated routes under `/api/v1/cad-checkins`: prepare, raw-byte upload, finalize, abort.
+- Added `CadCheckinService` with manifest validation, checkout/branch checks, file staging and SHA-256 verification, file version handling, BOM synchronization, Commit creation, retry and idempotency behavior.
+- Added/updated shared CAD Check-in contract and protocol documentation.
+
+### Commits observed
+
+- `2844d67` — `fix(cad-checkin): retry root checkout release safely`.
+  - Hardened repeated finalize: if a prior finalize committed but root checkout release failed, a replay can retry release only when the checkout still belongs to the same session; a later checkout by the same user must not be cleared.
+- `cd5f0b4` — `fix(cad-checkin): include session creation timestamp in row type`.
+  - Added `createdAt` to `SessionRow`, fixing TypeScript errors at the retry-release logic.
+
+### Checks run by owner
+
+- `npm run build` passed at `2844d67`. Vite client, API server, jobs worker and third-party notices completed. Non-fatal bundle-size and build warnings were emitted.
+- `npm run typecheck` passed at `2844d67`.
+- After pulling `cd5f0b4`, `npm run typecheck` passed for all projects.
+- `npm run db:check-migrations` was invoked but stopped with the script's requirement for both `MIGRATED_DATABASE_URL` and `PUSHED_DATABASE_URL`. No migration comparison was completed by that command.
+- A targeted `npm test` invocation did not produce a valid test run: Vitest reported no test files for the supplied filters and its bootstrap reported `DATABASE_URL` missing. Do not record these tests as passed.
+
+### GitHub work
+
+- PR #1 remains an open Draft targeting `abelle/pdm-server`.
+- The PR description was updated to distinguish implemented server work from missing validation and the out-of-scope Windows CAD Bridge.
+- The local working tree had two untracked single-server deployment files; preserve them.
+
+## Earlier verified build baseline
+
+The owner previously ran the full production build and strict typecheck before the latest two small fixes. The full build has not yet been repeated on `cd5f0b4`; repeat it only if needed after focused validation or before deployment.

@@ -38,13 +38,20 @@ function PartDetailPage() {
   const search = Route.useSearch()
 
   const save = useResourceMutation({
-    mutationFn: (updated: Part) =>
+    mutationFn: ({
+      updated,
+      generation,
+    }: {
+      updated: Part
+      generation?: string
+    }) =>
       apiFetch(`/api/v1/parts/${updated.id}`, {
         method: 'PUT',
+        headers: generation ? { 'checkout-generation': generation } : undefined,
         body: JSON.stringify(updated),
       }),
     invalidates: ['parts'],
-    onSuccess: (_data, updated) => {
+    onSuccess: (_data, { updated }) => {
       showSuccess(
         'Part updated',
         `${updated.itemNumber} has been updated successfully`,
@@ -60,7 +67,9 @@ function PartDetailPage() {
     mutationFn: ({
       deleted,
       intent,
+      checkoutGeneration,
     }: {
+      checkoutGeneration?: string
       deleted: Part
       intent: ItemDeleteIntent
     }) =>
@@ -68,6 +77,7 @@ function PartDetailPage() {
         itemId: deleted.id!,
         mainDeletePath: `/api/v1/parts/${deleted.id}`,
         intent,
+        checkoutGeneration,
       }),
     invalidates: ['parts', 'change-orders'],
     onSuccess: (_data, { deleted, intent }) => {
@@ -91,14 +101,24 @@ function PartDetailPage() {
 
   if (!part) return null
 
-  const handleSave = async (updatedPart: Part) => {
+  const handleSave = async (
+    updatedPart: Part,
+    _branchId?: string,
+    options?: { checkoutGeneration?: string },
+  ) => {
     if (!part.id) return
-    await save.mutateAsync(updatedPart)
+    await save.mutateAsync({
+      updated: updatedPart,
+      generation: options?.checkoutGeneration,
+    })
   }
 
-  const handleDelete = async (intent: ItemDeleteIntent) => {
+  const handleDelete = async (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => {
     if (!part.id) return
-    await remove.mutateAsync({ deleted: part, intent })
+    await remove.mutateAsync({ deleted: part, intent, checkoutGeneration })
   }
 
   const handleCancel = () => {

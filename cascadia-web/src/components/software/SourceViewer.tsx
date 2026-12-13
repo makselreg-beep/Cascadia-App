@@ -64,6 +64,7 @@ interface SourceViewerProps {
   canImport?: boolean
   /** Enable in-app editing (server still enforces checkout/lock rules) */
   canEdit?: boolean
+  getCheckoutGeneration?: () => string | undefined
   /**
    * Why writing is unavailable, when the caller knows. Rendered where the
    * edit controls would be: without it a read-only tree looks identical to
@@ -334,6 +335,7 @@ export function SourceViewer({
   itemId,
   canImport = true,
   canEdit = false,
+  getCheckoutGeneration,
   readOnlyReason,
   onImported,
 }: SourceViewerProps) {
@@ -341,6 +343,10 @@ export function SourceViewer({
   const { confirm } = useAlertDialog()
   const invalidate = useInvalidateResources()
 
+  const checkoutHeaders = useCallback(() => {
+    const generation = getCheckoutGeneration?.()
+    return generation ? { 'checkout-generation': generation } : undefined
+  }, [getCheckoutGeneration])
   // Which file the user is looking at. Selection is local; the file read
   // below follows it through the cache, so re-opening a file it already
   // holds costs nothing.
@@ -428,6 +434,7 @@ export function SourceViewer({
       for (const [path, content] of dirtyFiles) {
         await apiFetch(`/api/v1/software/${itemId}/file`, {
           method: 'PUT',
+          headers: checkoutHeaders(),
           body: JSON.stringify({ path, content }),
         })
       }
@@ -440,7 +447,7 @@ export function SourceViewer({
     } finally {
       setIsSavingDraft(false)
     }
-  }, [dirtyFiles, itemId, handleError, invalidate])
+  }, [checkoutHeaders, dirtyFiles, itemId, handleError, invalidate])
 
   // Auto-save dirty files every 30s (proposal §5.2). Nothing is dirty means
   // no interval at all, so an idle viewer never invalidates anything.
@@ -457,6 +464,7 @@ export function SourceViewer({
       mutationFn: async (message) => {
         await apiFetch(`/api/v1/software/${itemId}/commit`, {
           method: 'POST',
+          headers: checkoutHeaders(),
           body: JSON.stringify({ message }),
         })
       },
@@ -486,6 +494,7 @@ export function SourceViewer({
     mutationFn: async () => {
       await apiFetch(`/api/v1/software/${itemId}/draft/discard`, {
         method: 'POST',
+        headers: checkoutHeaders(),
       })
     },
     invalidates: ['software'],
@@ -518,6 +527,7 @@ export function SourceViewer({
         `/api/v1/software/${itemId}/file`,
         {
           method: 'PUT',
+          headers: checkoutHeaders(),
           body: JSON.stringify({ path, content: '' }),
         },
       )
@@ -552,6 +562,7 @@ export function SourceViewer({
         `/api/v1/software/${itemId}/file/rename`,
         {
           method: 'POST',
+          headers: checkoutHeaders(),
           body: JSON.stringify({ fromPath, toPath }),
         },
       )
@@ -581,7 +592,7 @@ export function SourceViewer({
     mutationFn: async (path) => {
       await apiFetch(
         `/api/v1/software/${itemId}/file?path=${encodeURIComponent(path)}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: checkoutHeaders() },
       )
     },
     invalidates: ['software'],
@@ -622,6 +633,7 @@ export function SourceViewer({
         const response = await fetch(`/api/v1/software/${itemId}/files`, {
           method: 'POST',
           body: formData,
+          headers: checkoutHeaders(),
         })
         if (!response.ok) {
           throw await apiErrorFromResponse(response, 'Import failed')
@@ -636,7 +648,7 @@ export function SourceViewer({
         setIsImporting(false)
       }
     },
-    [itemId, showSuccess, handleError, invalidate, onImported],
+    [itemId, checkoutHeaders, showSuccess, handleError, invalidate, onImported],
   )
 
   const handleZipSelected = useCallback(

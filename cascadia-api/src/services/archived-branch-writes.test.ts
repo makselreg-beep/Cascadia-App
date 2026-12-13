@@ -465,12 +465,13 @@ describe('archived branches accept no writes', () => {
     { keepLock }: { keepLock: boolean },
   ): Promise<TrackedItem> {
     const part = await createReleasedPart()
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: part.masterId, branchId },
       user.id,
     )
     const saved = await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId,
         itemId: part.id,
         changes: { name: 'Edited on the branch' },
@@ -479,7 +480,12 @@ describe('archived branches accept no writes', () => {
       user.id,
     )
     if (!keepLock) {
-      await CheckoutService.checkin(part.masterId, branchId, user.id)
+      await CheckoutService.checkin(
+        part.masterId,
+        branchId,
+        user.id,
+        checkout.checkoutGeneration!,
+      )
     }
     const row = takeFirst(
       await testDb.db

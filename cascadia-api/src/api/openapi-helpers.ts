@@ -155,14 +155,15 @@ export interface OpenApiMetadata {
     params?: z.ZodType
   }
   /**
-   * Success-side responses. Provide the *inner* payload schema; it is wrapped
-   * in the `{ data: ... }` envelope automatically. For raw `Response` returns
+   * Provide the *inner* success payload schema; it is wrapped in the
+   * `{ data: ... }` envelope automatically. Set `error: true` to document
+   * a complete error envelope. For raw `Response` returns
    * (file streams, SSE, custom Set-Cookie), pass `raw: true` and supply
    * `mediaType` + `description` instead.
    */
   responses?: Record<
     number,
-    | { schema: z.ZodType; description?: string }
+    | { schema: z.ZodType; description?: string; error?: true }
     | { raw: true; mediaType: string; description?: string }
   >
 }
@@ -226,7 +227,9 @@ export function metadataToSpec(meta: OpenApiMetadata): DescribeRouteOptions {
           description: resp.description ?? 'Success',
           content: {
             'application/json': {
-              schema: resolver(dataResponse(resp.schema)),
+              schema: resolver(
+                resp.error ? resp.schema : dataResponse(resp.schema),
+              ),
             },
           },
         }

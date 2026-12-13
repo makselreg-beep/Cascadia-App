@@ -31,6 +31,7 @@ import { getMainProtectionSummary } from '../items/branch-protection'
 import { CrossDesignReferenceService } from './CrossDesignReferenceService'
 import { DesignService } from './DesignService'
 import { releaseBranchLocks } from './checkout-locks'
+import { lockBomParentsForItemDeletion } from './bom-lock'
 import type { CrossDesignReferenceToItem } from './CrossDesignReferenceService'
 import type { TransactionClient } from '../db'
 import type { BranchType } from '@cascadia/commons/versioning/branch-types'
@@ -482,6 +483,7 @@ export class BranchService {
                 inArray(branchItems.currentItemId, itemIds),
               ),
             )
+          await lockBomParentsForItemDeletion(tx, itemIds)
           const discarded = await tx
             .delete(items)
             .where(inArray(items.id, itemIds))
@@ -644,6 +646,7 @@ export class BranchService {
         await tx.delete(branchItems).where(eq(branchItems.id, row.id))
 
         if (draftId) {
+          await lockBomParentsForItemDeletion(tx, [draftId])
           const [draft] = await tx
             .delete(items)
             .where(eq(items.id, draftId))
@@ -1159,11 +1162,14 @@ export class BranchService {
    * whose parts used a lifecycle with a differently-named released state never
    * became protected: released items stayed directly editable on main forever.
    */
-  static async isMainBranchProtected(designId: string): Promise<boolean> {
-    const releasedStates = await this.getReleasedStateIds(designId)
+  static async isMainBranchProtected(
+    designId: string,
+    tx?: TransactionClient,
+  ): Promise<boolean> {
+    const releasedStates = await this.getReleasedStateIds(designId, tx)
     if (releasedStates.length === 0) return false
 
-    const releasedItems = await db
+    const releasedItems = await (tx ?? db)
       .select({ id: items.id })
       .from(items)
       .where(
@@ -1189,8 +1195,9 @@ export class BranchService {
    */
   static async getBranchProtectionScope(
     designId: string,
+    tx?: TransactionClient,
   ): Promise<BranchProtectionScope> {
-    const row = await db
+    const row = await (tx ?? db)
       .select({ settings: programs.settings })
       .from(designs)
       .innerJoin(programs, eq(designs.programId, programs.id))
@@ -1212,10 +1219,11 @@ export class BranchService {
    */
   private static async getReleasedStateIds(
     designId: string,
+    tx?: TransactionClient,
   ): Promise<Array<string>> {
     const { LifecycleService } = await import('./LifecycleService')
 
-    const presentTypes = await db
+    const presentTypes = await (tx ?? db)
       .selectDistinct({ itemType: items.itemType })
       .from(items)
       .where(and(eq(items.designId, designId), notDeleted()))
@@ -1228,6 +1236,7 @@ export class BranchService {
     for (const { itemType } of presentTypes) {
       for (const state of await LifecycleService.getReleasedFamilyStates(
         itemType,
+        tx,
       )) {
         states.add(state)
       }
@@ -1353,7 +1362,7 @@ export class BranchService {
   /**
    * Get the main branch for a design
    */
-  static async getMainBranch(designId: string) {
-    return DesignService.getDefaultBranch(designId)
+  static async getMainBranch(designId: string, tx?: TransactionClient) {
+    return DesignService.getDefaultBranch(designId, tx)
   }
 }

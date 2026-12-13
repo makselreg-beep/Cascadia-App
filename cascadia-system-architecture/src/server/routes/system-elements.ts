@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import type { SystemElement } from '@/items/types/system-element'
@@ -58,6 +59,12 @@ const updatePortSchema = z.object({
 })
 const portBranchQuerySchema = z.object({ branchId: branchIdField })
 
+function readCheckoutGeneration(request: Request) {
+  return checkoutGenerationSchema
+    .optional()
+    .parse(request.headers.get('checkout-generation') ?? undefined)
+}
+
 const relatedElementSchema = z.object({
   id: z.string().uuid(),
   masterId: z.string().uuid(),
@@ -109,7 +116,7 @@ app.put(
         body: systemElementUpdateSchema,
         ignoreKeys: () => itemReadEchoFields('SystemElement'),
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         // The schema permits `null` where the column is nullable, which the
         // interface spells as an absent optional; the type handler reads null
         // as "clear the column".
@@ -117,6 +124,9 @@ app.put(
           params.id,
           body as Partial<SystemElement>,
           user.id,
+          {
+            checkoutGeneration: readCheckoutGeneration(request),
+          },
         )
         return { systemElement }
       },
@@ -370,14 +380,14 @@ app.post(
           responses: { 201: { schema: z.object({ port: systemPortSchema }) } },
         },
       },
-      async ({ body: { branchId, ...input }, params, user }) => {
+      async ({ body: { branchId, ...input }, params, request, user }) => {
         await requireItemAccess(user.id, params.id)
         if (branchId) await requireBranchAccess(user.id, branchId)
         const port = await SystemElementService.addPort(
           params.id,
           input,
           user.id,
-          { branchId },
+          { branchId, checkoutGeneration: readCheckoutGeneration(request) },
         )
         return created({ port })
       },
@@ -407,7 +417,7 @@ app.put(
           responses: { 200: { schema: z.object({ port: systemPortSchema }) } },
         },
       },
-      async ({ body: { branchId, ...patch }, params, user }) => {
+      async ({ body: { branchId, ...patch }, params, request, user }) => {
         await requireItemAccess(user.id, params.id)
         if (branchId) await requireBranchAccess(user.id, branchId)
         const port = await SystemElementService.updatePort(
@@ -415,7 +425,7 @@ app.put(
           params.portId,
           patch,
           user.id,
-          { branchId },
+          { branchId, checkoutGeneration: readCheckoutGeneration(request) },
         )
         return { port }
       },
@@ -455,7 +465,7 @@ app.delete(
           params.id,
           params.portId,
           user.id,
-          { branchId },
+          { branchId, checkoutGeneration: readCheckoutGeneration(request) },
         )
         return { success: true }
       },

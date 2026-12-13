@@ -174,11 +174,11 @@ describe('item.update guard coverage', () => {
       } as any,
       user.id,
     )
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { branchId: branch.id, itemMasterId: part.masterId! },
       user.id,
     )
-    return { branch, part }
+    return { branch, part, checkout }
   }
 
   async function branchRow(branchId: string, masterId: string) {
@@ -204,11 +204,12 @@ describe('item.update guard coverage', () => {
           ? { reason: 'names are frozen' }
           : undefined,
     })
-    const { branch, part } = await checkedOutPart('mint')
+    const { branch, part, checkout } = await checkedOutPart('mint')
 
     await expect(
       CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Renamed' },
@@ -233,10 +234,11 @@ describe('item.update guard coverage', () => {
           ? { reason: 'one rename per change order' }
           : undefined,
     })
-    const { branch, part } = await checkedOutPart('inplace')
+    const { branch, part, checkout } = await checkedOutPart('inplace')
 
     const first = await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: branch.id,
         itemId: part.id,
         changes: { name: 'Renamed once' },
@@ -248,6 +250,7 @@ describe('item.update guard coverage', () => {
     await expect(
       CheckoutService.saveChanges(
         {
+          checkoutGeneration: checkout.checkoutGeneration!,
           branchId: branch.id,
           itemId: part.id,
           changes: { name: 'Renamed twice' },
@@ -271,10 +274,11 @@ describe('item.update guard coverage', () => {
         seen.push(intent)
       },
     })
-    const { branch, part } = await checkedOutPart('flags')
+    const { branch, part, checkout } = await checkedOutPart('flags')
 
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: branch.id,
         itemId: part.id,
         changes: { name: 'Observed' },

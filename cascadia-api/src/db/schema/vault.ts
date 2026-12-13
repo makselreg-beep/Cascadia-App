@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -15,9 +16,10 @@ import {
   varchar,
 } from 'drizzle-orm/pg-core'
 import { relations, sql } from 'drizzle-orm'
+import { checkoutGeneration } from './checkout-generations'
 import { users } from './users'
 import { items } from './items'
-import { branches } from './versioning'
+import { branchItems, branches, commits } from './versioning'
 import type { AnyPgColumn } from 'drizzle-orm/pg-core'
 import type { OptionApplicability } from '@cascadia/commons/types/variants'
 
@@ -45,6 +47,8 @@ export const vaultFiles = pgTable(
     isCheckedOut: boolean('is_checked_out').notNull().default(false), // Lock status
     checkedOutBy: uuid('checked_out_by').references(() => users.id),
     checkedOutAt: timestamp('checked_out_at', { withTimezone: true }),
+    checkoutGeneration: checkoutGeneration('checkout_generation'),
+    checkoutExpiresAt: timestamp('checkout_expires_at', { withTimezone: true }),
     uploadedBy: uuid('uploaded_by')
       .notNull()
       .references(() => users.id),
@@ -147,6 +151,27 @@ export const vaultFiles = pgTable(
   ],
 )
 
+/** Source-side placement at a transfer. Each vault row is one File Version. */
+export const vaultFileTransferPlacements = pgTable(
+  'vault_file_transfer_placements',
+  {
+    fileId: uuid('file_id')
+      .notNull()
+      .references(() => vaultFiles.id, { onDelete: 'restrict' }),
+    sourceExitCommitId: uuid('source_exit_commit_id')
+      .notNull()
+      .references(() => commits.id, { onDelete: 'restrict' }),
+    sourceBranchId: uuid('source_branch_id').references(() => branches.id, {
+      onDelete: 'restrict',
+    }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.fileId, table.sourceExitCommitId] }),
+    index('idx_vault_transfer_exit_commit').on(table.sourceExitCommitId),
+    index('idx_vault_transfer_source_branch').on(table.sourceBranchId),
+  ],
+)
+
 export const vaultFileHistory = pgTable(
   'vault_file_history',
   {
@@ -187,6 +212,81 @@ export const vaultFileHistory = pgTable(
  * the unrotated page), so it survives zooming, rotation, and rendering at any
  * device pixel ratio.
  */
+/**
+ * Durable CAD check-in sessions. The manifest is the immutable request
+ * snapshot; upload bytes live in the vault's staging namespace until finalize.
+ */
+export const cadCheckinSessions = pgTable(
+  'cad_checkin_sessions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    checkoutId: uuid('checkout_id')
+      .notNull()
+      .references(() => branchItems.id, { onDelete: 'cascade' }),
+    branchId: uuid('branch_id')
+      .notNull()
+      .references(() => branches.id, { onDelete: 'cascade' }),
+    rootItemId: uuid('root_item_id')
+      .notNull()
+      .references(() => items.id, { onDelete: 'cascade' }),
+    rootItemMasterId: uuid('root_item_master_id').notNull(),
+    baseCommitId: uuid('base_commit_id'),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => users.id),
+    status: varchar('status', { length: 20 }).notNull().default('prepared'),
+    manifest: jsonb('manifest').notNull(),
+    filePlan: jsonb('file_plan').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    finalizedAt: timestamp('finalized_at', { withTimezone: true }),
+    finalCommitId: uuid('final_commit_id'),
+    rootCheckoutGeneration: checkoutGeneration('root_checkout_generation'),
+    attemptGeneration: checkoutGeneration('attempt_generation'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_cad_checkin_sessions_checkout').on(table.checkoutId),
+    index('idx_cad_checkin_sessions_branch').on(table.branchId),
+    index('idx_cad_checkin_sessions_creator').on(table.createdBy),
+    index('idx_cad_checkin_sessions_expiry').on(table.expiresAt),
+  ],
+)
+
+/**
+ * One staged upload per manifest file. The unique key makes a retried PUT
+ * idempotent without allowing two byte streams to claim the same client ID.
+ */
+export const cadCheckinUploads = pgTable(
+  'cad_checkin_uploads',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sessionId: uuid('session_id')
+      .notNull()
+      .references(() => cadCheckinSessions.id, { onDelete: 'cascade' }),
+    clientFileId: varchar('client_file_id', { length: 160 }).notNull(),
+    storagePath: text('storage_path').notNull(),
+    fileSize: bigint('file_size', { mode: 'number' }).notNull(),
+    fileHash: varchar('file_hash', { length: 64 }).notNull(),
+    appliedFileId: uuid('applied_file_id'),
+    appliedAt: timestamp('applied_at', { withTimezone: true }),
+    uploadedAt: timestamp('uploaded_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_cad_checkin_upload_session_file').on(
+      table.sessionId,
+      table.clientFileId,
+    ),
+    index('idx_cad_checkin_uploads_session').on(table.sessionId),
+  ],
+)
+
 export const vaultFileAnnotations = pgTable(
   'vault_file_annotations',
   {

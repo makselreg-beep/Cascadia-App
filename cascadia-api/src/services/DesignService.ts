@@ -22,6 +22,7 @@ import { notDeleted } from '../db/filters'
 import { branches, commits, designs, items, tags } from '../db/schema'
 import { NotFoundError, ValidationError } from '../errors'
 import { paginatedOrderBy } from '../db/paginated-order'
+import type { TransactionClient } from '../db'
 import type { SQL } from 'drizzle-orm'
 import type { BranchProtectionScope } from '@cascadia/commons/types/program'
 import { takeFirst } from '@/db/take-first'
@@ -359,8 +360,8 @@ export class DesignService {
   /**
    * Get design by ID
    */
-  static async getById(id: string) {
-    const result = await db
+  static async getById(id: string, tx?: TransactionClient) {
+    const result = await (tx ?? db)
       .select()
       .from(designs)
       .where(eq(designs.id, id))
@@ -784,8 +785,8 @@ export class DesignService {
   /**
    * Get the default (main) branch for a design
    */
-  static async getDefaultBranch(designId: string) {
-    const design = await this.getById(designId)
+  static async getDefaultBranch(designId: string, tx?: TransactionClient) {
+    const design = await this.getById(designId, tx)
     if (!design) {
       throw new NotFoundError('Design', designId, {
         operation: 'getDefaultBranch',
@@ -796,7 +797,7 @@ export class DesignService {
       return null
     }
 
-    const result = await db
+    const result = await (tx ?? db)
       .select()
       .from(branches)
       .where(eq(branches.id, design.defaultBranchId))

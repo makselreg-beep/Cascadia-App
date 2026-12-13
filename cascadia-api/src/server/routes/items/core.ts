@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import {
   and,
@@ -1312,7 +1313,16 @@ app.put(
 
         // If no branchId, use legacy update
         if (!branchId) {
-          const updated = await ItemService.update(params.id, changes, user.id)
+          const updated = await ItemService.update(
+            params.id,
+            changes,
+            user.id,
+            {
+              checkoutGeneration: checkoutGenerationSchema
+                .optional()
+                .parse(request.headers.get('checkout-generation') ?? undefined),
+            },
+          )
           return { item: updated }
         }
 
@@ -1338,6 +1348,9 @@ app.put(
           {
             branchId,
             itemId: params.id,
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
             changes,
             commitMessage: commitMessage || `Updated ${item.itemNumber}`,
           },
@@ -1471,6 +1484,9 @@ app.delete(
         branchId,
         commitMessage || `Deleted ${item.itemNumber}`,
         user.id,
+        checkoutGenerationSchema
+          .optional()
+          .parse(request.headers.get('checkout-generation') ?? undefined),
       )
 
       return {

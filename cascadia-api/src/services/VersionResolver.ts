@@ -22,6 +22,7 @@ import { likeContains } from '../db/like-pattern'
 import { BranchService } from './BranchService'
 import { DesignService } from './DesignService'
 
+import type { TransactionClient } from '../db'
 import type { VersionContext } from '@cascadia/commons/versioning/version-context'
 // Wire types live in commons so the web can name them; re-exported so
 // server callers keep importing them from here.
@@ -168,22 +169,39 @@ export class VersionResolver {
   static async getReleasedVersion(
     itemMasterId: string,
     designId: string,
+    tx?: TransactionClient,
   ): Promise<typeof items.$inferSelect | null> {
     // Get the main branch
-    const mainBranch = await DesignService.getDefaultBranch(designId)
+    const mainBranch = await DesignService.getDefaultBranch(designId, tx)
 
     // If commits exist, try commit-based versioning first
     if (mainBranch?.headCommitId) {
-      const commitItem = await this.getItemAtCommit(
+      const commitItem = await this.walkCommitHistory(
         itemMasterId,
         mainBranch.headCommitId,
+        designId,
+        tx,
       )
-      if (commitItem) {
-        return commitItem
+      if (commitItem !== undefined) {
+        return commitItem?.designId === designId ? commitItem : null
       }
       // Fall through to direct query if item not found in commit history
       // This handles cases where items were created directly (e.g., seed scripts)
       // but not yet committed to the version history
+    }
+    if (mainBranch) {
+      const [excluded] = await (tx ?? db)
+        .select({ id: branchItems.id })
+        .from(branchItems)
+        .where(
+          and(
+            eq(branchItems.branchId, mainBranch.id),
+            eq(branchItems.itemMasterId, itemMasterId),
+            eq(branchItems.changeType, 'deleted'),
+          ),
+        )
+        .limit(1)
+      if (excluded) return null
     }
 
     // Fallback: Query items directly when commits don't exist yet or item not in history
@@ -198,7 +216,7 @@ export class VersionResolver {
     // refuses these fallbacks outright for the same reason.
     const isReleasedRevision = notWorkingRevision()
 
-    let result = await db
+    let result = await (tx ?? db)
       .select()
       .from(items)
       .where(
@@ -216,7 +234,7 @@ export class VersionResolver {
       // Fallback: the most recent released-lineage version, when no current
       // version exists. Released-family membership is per the item's own
       // lifecycle (every row of one master shares a type), never a name.
-      const candidates = await db
+      const candidates = await (tx ?? db)
         .select()
         .from(items)
         .where(
@@ -234,6 +252,7 @@ export class VersionResolver {
         const { LifecycleService } = await import('./LifecycleService')
         const family = await LifecycleService.getReleasedFamilyStates(
           first.itemType,
+          tx,
         )
         const released = candidates.find((c) => family.includes(c.state))
         result = released ? [released] : []
@@ -245,7 +264,7 @@ export class VersionResolver {
     // design's copy could answer a released-version query. Ordered — a bare
     // limit(1) let the heap pick between rows sharing the fallback window.
     if (!result.at(0)) {
-      result = await db
+      result = await (tx ?? db)
         .select()
         .from(items)
         .where(
@@ -269,9 +288,10 @@ export class VersionResolver {
   static async getWorkingVersion(
     itemMasterId: string,
     branchId: string,
+    tx?: TransactionClient,
   ): Promise<typeof items.$inferSelect | null> {
     // First check if there's a branchItem entry for this item
-    const branchItem = await db
+    const branchItem = await (tx ?? db)
       .select()
       .from(branchItems)
       .where(
@@ -295,22 +315,30 @@ export class VersionResolver {
 
     const currentItemId = tracked?.currentItemId
     if (currentItemId) {
+      const branch = await BranchService.getById(branchId, tx)
+      if (!branch) return null
       // Return the branch-specific version
-      const item = await db
+      const item = await (tx ?? db)
         .select()
         .from(items)
-        .where(and(eq(items.id, currentItemId), notDeleted()))
+        .where(
+          and(
+            eq(items.id, currentItemId),
+            eq(items.designId, branch.designId),
+            notDeleted(),
+          ),
+        )
         .limit(1)
       return item.at(0) || null
     }
 
     // No branch-specific version, fall back to main
-    const branch = await BranchService.getById(branchId)
+    const branch = await BranchService.getById(branchId, tx)
     if (!branch) {
       return null
     }
 
-    return this.getReleasedVersion(itemMasterId, branch.designId)
+    return this.getReleasedVersion(itemMasterId, branch.designId, tx)
   }
 
   /**
@@ -319,8 +347,9 @@ export class VersionResolver {
   static async getItemAtCommit(
     itemMasterId: string,
     commitId: string,
+    tx?: TransactionClient,
   ): Promise<typeof items.$inferSelect | null> {
-    const commit = await db
+    const commit = await (tx ?? db)
       .select()
       .from(commits)
       .where(eq(commits.id, commitId))
@@ -332,7 +361,14 @@ export class VersionResolver {
     }
 
     // Walk backwards through commit history to find the item version
-    return this.walkCommitHistory(itemMasterId, commitId, commitRow.designId)
+    return (
+      (await this.walkCommitHistory(
+        itemMasterId,
+        commitId,
+        commitRow.designId,
+        tx,
+      )) ?? null
+    )
   }
 
   /**
@@ -358,8 +394,9 @@ export class VersionResolver {
   static async getReleasedItems(
     designId: string,
     filters?: ItemFilters,
+    tx?: TransactionClient,
   ): Promise<PaginatedItemsResult> {
-    const mainBranch = await DesignService.getDefaultBranch(designId)
+    const mainBranch = await DesignService.getDefaultBranch(designId, tx)
     if (!mainBranch) {
       return { items: [], total: 0 }
     }
@@ -374,9 +411,11 @@ export class VersionResolver {
     // branchItems fallback to be answered from a different source, which
     // reported `total: 0` for a design holding hundreds of items.
     if (mainBranch.headCommitId) {
-      const commitResult = await this.getItemsAtCommit(
+      const commitResult = await this.listCommitItems(
         mainBranch.headCommitId,
         filters,
+        tx,
+        designId,
       )
       if (commitResult.total > 0) {
         return commitResult
@@ -385,27 +424,65 @@ export class VersionResolver {
     }
 
     // Fallback: no commits yet — try branchItems on main branch
-    const mainBranchItemsList = await db
-      .select({ currentItemId: branchItems.currentItemId })
+    const mainBranchItemsList = await (tx ?? db)
+      .select({
+        currentItemId: branchItems.currentItemId,
+        masterId: branchItems.itemMasterId,
+        changeType: branchItems.changeType,
+      })
       .from(branchItems)
       .where(eq(branchItems.branchId, mainBranch.id))
 
     const currentItemIds = mainBranchItemsList
+      .filter((bi) => bi.changeType !== 'deleted')
       .map((bi) => bi.currentItemId)
       .filter((id): id is string => id !== null)
 
+    const excluded = new Set(
+      mainBranchItemsList
+        .filter((row) => row.changeType === 'deleted')
+        .map((row) => row.masterId),
+    )
+    if (mainBranch.headCommitId) {
+      const retired = await (tx ?? db).execute<{ master_id: string }>(sql`
+        WITH RECURSIVE ${commitAncestorDepthCte(mainBranch.headCommitId)},
+        ${ancestorsDedupedCte},
+        latest AS (
+          SELECT DISTINCT ON (i.master_id) i.master_id, iv.change_type, i.design_id
+          FROM item_versions iv
+          JOIN items i ON i.id = iv.item_id
+          JOIN ancestors a ON a.id = iv.commit_id
+          JOIN commits c ON c.id = iv.commit_id AND c.design_id = ${designId}
+          WHERE i.is_deleted IS NOT TRUE OR iv.change_type = 'deleted'
+          ORDER BY i.master_id, a.depth ASC, a.created_at DESC, a.id ASC,
+                   i.created_at DESC, i.id ASC
+        )
+        SELECT master_id FROM latest WHERE change_type = 'deleted' OR design_id IS DISTINCT FROM ${designId}
+      `)
+      for (const row of retired) excluded.add(row.master_id)
+    }
+
     if (currentItemIds.length > 0) {
-      const result = await db
+      const result = await (tx ?? db)
         .select()
         .from(items)
-        .where(and(inArray(items.id, currentItemIds), notDeleted()))
-      return this.applyFilters(result, filters)
+        .where(
+          and(
+            eq(items.designId, designId),
+            inArray(items.id, currentItemIds),
+            notDeleted(),
+          ),
+        )
+      return this.applyFilters(
+        result.filter((item) => !excluded.has(item.masterId)),
+        filters,
+      )
     }
 
     // Final fallback: isCurrent items for the design. Working copies are
     // excluded - on a design whose work all happens on a branch, this
     // fallback otherwise listed that branch's drafts as main's contents.
-    const result = await db
+    const result = await (tx ?? db)
       .select()
       .from(items)
       .where(
@@ -416,7 +493,10 @@ export class VersionResolver {
           notDeleted(),
         ),
       )
-    return this.applyFilters(result, filters)
+    return this.applyFilters(
+      result.filter((item) => !excluded.has(item.masterId)),
+      filters,
+    )
   }
 
   /**
@@ -511,19 +591,21 @@ export class VersionResolver {
       ${ancestorsDedupedCte},
       resolved AS (
         SELECT DISTINCT ON (i.master_id)
-               i.id, i.master_id, iv.change_type
+               i.id, i.master_id, i.design_id, iv.change_type
         FROM item_versions iv
         INNER JOIN items i ON i.id = iv.item_id
         INNER JOIN ancestors a ON a.id = iv.commit_id
         INNER JOIN commits target ON target.id = ${headCommitId}
-        WHERE i.design_id = target.design_id
-          AND i.is_deleted IS NOT TRUE
+        INNER JOIN commits owner ON owner.id = iv.commit_id AND owner.design_id = target.design_id
+        WHERE (i.is_deleted IS NOT TRUE OR iv.change_type = 'deleted')
         ORDER BY i.master_id,
                  a.depth ASC, a.created_at DESC, a.id ASC,
                  i.created_at DESC, i.id ASC
       ),
       main_items AS (
-        SELECT id, master_id FROM resolved WHERE change_type <> 'deleted'
+        SELECT id, master_id, design_id FROM resolved
+        WHERE change_type <> 'deleted'
+          AND design_id = (SELECT design_id FROM branches WHERE id = ${branchId})
       ),
       tracked AS (
         SELECT item_master_id, current_item_id, change_type
@@ -540,6 +622,7 @@ export class VersionResolver {
         LEFT JOIN tracked t ON t.item_master_id = m.master_id
         LEFT JOIN items bv
           ON bv.id = t.current_item_id AND bv.is_deleted IS NOT TRUE
+          AND bv.design_id = m.design_id
       ),
       added AS (
         SELECT bv.id
@@ -547,6 +630,7 @@ export class VersionResolver {
         INNER JOIN items bv
           ON bv.id = t.current_item_id AND bv.is_deleted IS NOT TRUE
         WHERE t.change_type IS DISTINCT FROM 'deleted'
+          AND bv.design_id = (SELECT design_id FROM branches WHERE id = ${branchId})
           AND NOT EXISTS (
             SELECT 1 FROM main_items m WHERE m.master_id = t.item_master_id
           )
@@ -634,7 +718,13 @@ export class VersionResolver {
             await db
               .select()
               .from(items)
-              .where(and(inArray(items.id, branchVersionIds), notDeleted()))
+              .where(
+                and(
+                  inArray(items.id, branchVersionIds),
+                  eq(items.designId, branch.designId),
+                  notDeleted(),
+                ),
+              )
           ).map((row) => [row.id, row])
         : [],
     )
@@ -690,17 +780,37 @@ export class VersionResolver {
   static async getItemsAtCommit(
     commitId: string,
     filters?: ItemFilters,
+    tx?: TransactionClient,
+  ): Promise<PaginatedItemsResult> {
+    return this.listCommitItems(commitId, filters, tx)
+  }
+
+  private static async listCommitItems(
+    commitId: string,
+    filters?: ItemFilters,
+    tx?: TransactionClient,
+    currentDesignId?: string,
   ): Promise<PaginatedItemsResult> {
     if (!this.canResolveAtCommitInSql(filters)) {
-      return this.getItemsAtCommitInMemory(commitId, filters)
+      return this.getItemsAtCommitInMemory(
+        commitId,
+        filters,
+        tx,
+        currentDesignId,
+      )
     }
 
-    const page = await this.resolveItemIdsAtCommit(commitId, filters)
+    const page = await this.resolveItemIdsAtCommit(
+      commitId,
+      filters,
+      tx,
+      currentDesignId,
+    )
     if (page.ids.length === 0) {
       return { items: [], total: page.total }
     }
 
-    const rows = await db
+    const rows = await (tx ?? db)
       .select()
       .from(items)
       .where(inArray(items.id, page.ids))
@@ -809,21 +919,25 @@ export class VersionResolver {
   private static async resolveItemIdsAtCommit(
     commitId: string,
     filters?: ItemFilters,
+    tx?: TransactionClient,
+    currentDesignId?: string,
   ): Promise<{ ids: Array<string>; total: number }> {
     const conditions = [
       sql`r.change_type <> 'deleted'`,
+      ...(currentDesignId ? [sql`r.design_id = ${currentDesignId}`] : []),
       ...this.itemFilterConditions(filters, 'r'),
     ]
 
     const limit = filters?.limit
     const offset = filters?.offset ?? 0
 
-    const rows = await db.execute(sql`
+    const rows = await (tx ?? db).execute(sql`
       WITH RECURSIVE ${commitAncestorDepthCte(commitId)},
       ${ancestorsDedupedCte},
       resolved AS (
         SELECT DISTINCT ON (i.master_id)
                i.id,
+               i.design_id,
                i.item_number,
                i.name,
                i.state,
@@ -833,8 +947,8 @@ export class VersionResolver {
         INNER JOIN items i ON i.id = iv.item_id
         INNER JOIN ancestors a ON a.id = iv.commit_id
         INNER JOIN commits target ON target.id = ${commitId}
-        WHERE i.design_id = target.design_id
-          AND i.is_deleted IS NOT TRUE
+        INNER JOIN commits owner ON owner.id = iv.commit_id AND owner.design_id = target.design_id
+        WHERE (i.is_deleted IS NOT TRUE OR iv.change_type = 'deleted')
         ORDER BY i.master_id,
                  a.depth ASC, a.created_at DESC, a.id ASC,
                  i.created_at DESC, i.id ASC
@@ -882,8 +996,10 @@ export class VersionResolver {
   private static async getItemsAtCommitInMemory(
     commitId: string,
     filters?: ItemFilters,
+    tx?: TransactionClient,
+    currentDesignId?: string,
   ): Promise<PaginatedItemsResult> {
-    const commit = await db
+    const commit = await (tx ?? db)
       .select()
       .from(commits)
       .where(eq(commits.id, commitId))
@@ -897,32 +1013,25 @@ export class VersionResolver {
     const designId = commitRow.designId
 
     // Get all commit ancestors in one query using recursive CTE
-    const commitAncestors = await this.getCommitAncestors(commitId)
-    const commitIdSet = new Set(commitAncestors.map((c) => c.id))
-
-    // Get all items for this design in one query
-    const designItems = await db
-      .select()
-      .from(items)
-      .where(and(eq(items.designId, designId), notDeleted()))
+    const commitAncestors = await this.getCommitAncestors(commitId, tx)
+    const ancestorIds = commitAncestors.map((c) => c.id)
 
     // Get all itemVersions for this design in one query
-    const allItemVersions = await db
+    const allItemVersions = await (tx ?? db)
       .select({
         itemVersion: itemVersions,
         item: items,
       })
       .from(itemVersions)
       .innerJoin(items, eq(itemVersions.itemId, items.id))
-      .where(and(eq(items.designId, designId), notDeleted()))
-
-    // Group items and versions by masterId
-    const itemsByMaster = new Map<string, Array<typeof items.$inferSelect>>()
-    for (const item of designItems) {
-      const list = itemsByMaster.get(item.masterId) || []
-      list.push(item)
-      itemsByMaster.set(item.masterId, list)
-    }
+      .innerJoin(commits, eq(commits.id, itemVersions.commitId))
+      .where(
+        and(
+          eq(commits.designId, designId),
+          inArray(commits.id, ancestorIds),
+          sql`(${notDeleted()} or ${itemVersions.changeType} = 'deleted')`,
+        ),
+      )
 
     // Group itemVersions by masterId, resolved in ancestry order
     const versionsByMaster = new Map<
@@ -954,25 +1063,13 @@ export class VersionResolver {
 
     // For each masterId, find the version that was current at this commit (in-memory)
     const result: Array<typeof items.$inferSelect> = []
-    for (const [masterId] of itemsByMaster) {
-      const versions = versionsByMaster.get(masterId) || []
-
-      // Find the most recent version that was committed in our history
-      let foundItem: typeof items.$inferSelect | null = null
-      for (const iv of versions) {
-        if (commitIdSet.has(iv.itemVersion.commitId)) {
-          // Check if this was a delete
-          if (iv.itemVersion.changeType === 'deleted') {
-            foundItem = null
-            break
-          }
-          foundItem = iv.item
-          break
-        }
-      }
-
-      if (foundItem) {
-        result.push(foundItem)
+    for (const [latest] of versionsByMaster.values()) {
+      if (
+        latest &&
+        latest.itemVersion.changeType !== 'deleted' &&
+        (!currentDesignId || latest.item.designId === currentDesignId)
+      ) {
+        result.push(latest.item)
       }
     }
 
@@ -1003,44 +1100,33 @@ export class VersionResolver {
     itemMasterId: string,
     commitId: string,
     designId: string,
-  ): Promise<typeof items.$inferSelect | null> {
-    // Get all items with this masterId
-    const itemVersionsList = await db
-      .select()
-      .from(items)
-      .where(
-        and(
-          eq(items.masterId, itemMasterId),
-          eq(items.designId, designId),
-          notDeleted(),
-        ),
-      )
-
-    if (itemVersionsList.length === 0) {
-      return null
-    }
-
+    tx?: TransactionClient,
+  ): Promise<typeof items.$inferSelect | null | undefined> {
     // Get all commits up to and including the target commit
-    const commitHistory = await this.getCommitAncestors(commitId)
-    const commitIdSet = new Set(commitHistory.map((c) => c.id))
+    const commitHistory = await this.getCommitAncestors(commitId, tx)
 
     // Build position map from commit ancestry (most recent = 0)
     const commitPositionMap = new Map<string, number>()
     commitHistory.forEach((c, i) => commitPositionMap.set(c.id, i))
 
     // Find which item version was introduced in a commit in our history
-    const itemVersionsWithCommits = await db
+    const itemVersionsWithCommits = await (tx ?? db)
       .select({
         itemVersion: itemVersions,
         item: items,
       })
       .from(itemVersions)
       .innerJoin(items, eq(itemVersions.itemId, items.id))
+      .innerJoin(commits, eq(commits.id, itemVersions.commitId))
       .where(
         and(
           eq(items.masterId, itemMasterId),
-          eq(items.designId, designId),
-          notDeleted(),
+          eq(commits.designId, designId),
+          inArray(
+            commits.id,
+            commitHistory.map((commit) => commit.id),
+          ),
+          sql`(${notDeleted()} or ${itemVersions.changeType} = 'deleted')`,
         ),
       )
 
@@ -1051,18 +1137,10 @@ export class VersionResolver {
     )
 
     // Find the most recent version that was committed in our history
-    for (const iv of itemVersionsWithCommits) {
-      if (commitIdSet.has(iv.itemVersion.commitId)) {
-        // Check if this was a delete
-        if (iv.itemVersion.changeType === 'deleted') {
-          return null
-        }
-        return iv.item
-      }
-    }
-
-    // No version found in commit history - item didn't exist at this point
-    return null
+    const latest = itemVersionsWithCommits[0]
+    // Undefined is the legacy no-history case; null records an explicit removal.
+    if (!latest) return undefined
+    return latest.itemVersion.changeType === 'deleted' ? null : latest.item
   }
 
   /**
@@ -1111,8 +1189,9 @@ export class VersionResolver {
    */
   private static async getCommitAncestors(
     commitId: string,
+    tx?: TransactionClient,
   ): Promise<Array<{ id: string; depth: number }>> {
-    const result = await db.execute(sql`
+    const result = await (tx ?? db).execute(sql`
       WITH RECURSIVE ${commitAncestorDepthCte(commitId)}
       SELECT id, depth FROM (
         SELECT DISTINCT ON (id) id, depth, created_at
@@ -1446,7 +1525,7 @@ export class VersionResolver {
               branch.baseCommitId,
               designId,
             )
-            exists = itemAtBase !== null
+            exists = itemAtBase != null
           }
         }
 

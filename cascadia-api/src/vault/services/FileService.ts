@@ -3,12 +3,12 @@
 
 import {
   and,
+  asc,
   desc,
   eq,
   inArray,
   isNotNull,
   isNull,
-  lt,
   ne,
   or,
   sql,
@@ -24,6 +24,14 @@ import {
   optionApplicabilitySchema,
 } from '@cascadia/commons/types/variants'
 import { db } from '../../db'
+import { commitAncestorSetCte } from '../../db/commit-ancestry'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+  recordCheckoutRelease,
+  releasedCheckout,
+} from '../../services/checkout-locks'
 import {
   FILE_CHECKED_IN,
   FILE_DELETED,
@@ -33,12 +41,16 @@ import {
 } from '../../events'
 import {
   branches,
+  commits,
   designs,
+  itemFieldChanges,
+  itemVersions,
   items,
   parts,
   users,
   vaultFileHistory,
   vaultFiles,
+  vaultFileTransferPlacements,
 } from '../../db/schema'
 import { StorageFactory } from '../storage'
 import {
@@ -58,6 +70,7 @@ import {
 } from '../utils'
 import { CommitService } from '../../services/CommitService'
 import { BranchService } from '../../services/BranchService'
+import { VersionResolver } from '../../services/VersionResolver'
 import { ItemService } from '../../items/services/ItemService'
 import type {
   CategorySource,
@@ -112,6 +125,11 @@ export interface UploadFileOptions {
   uploadedBy: string
   maxSizeBytes?: number
   allowDuplicates?: boolean
+  /** Defer history commit creation to a compound operation. */
+  skipCommit?: boolean
+  /** Optional stable id supplied by an idempotent compound upload. */
+  fileId?: string
+  guard?: (tx: TransactionClient) => Promise<void>
   /** Designate this upload as the item's thumbnail (image files only) */
   isItemThumbnail?: boolean
   /** Null/omitted means common to every execution of the owning Part. */
@@ -231,7 +249,7 @@ export class FileService {
   /**
    * Get storage instance from database settings (with fallback to env)
    */
-  private static async getStorage(): Promise<VaultStorage> {
+  static async getStorage(): Promise<VaultStorage> {
     return StorageFactory.createFromSettings()
   }
 
@@ -334,6 +352,8 @@ export class FileService {
       uploadedBy,
       maxSizeBytes = 100 * 1024 * 1024, // 100MB default
       allowDuplicates = true, // Opt-in: set false to reject files with duplicate SHA-256 hashes per item
+      skipCommit = false,
+      fileId: requestedFileId,
       isItemThumbnail = false,
       applicability = null,
     } = options
@@ -408,6 +428,27 @@ export class FileService {
     // Generate file hash
     const fileHash = await generateFileHash(file)
 
+    // A compound CAD check-in supplies a stable file id so a retried finalize
+    // can discover the already-created row instead of creating a duplicate.
+    if (requestedFileId) {
+      const existing = await this.getFileMetadata(requestedFileId)
+      if (existing) {
+        if (
+          existing.itemId !== itemId ||
+          existing.branchId !== (branchId ?? null) ||
+          existing.fileHash !== fileHash ||
+          !existing.isLatestVersion ||
+          existing.deletedAt
+        ) {
+          throw new ConflictError(
+            'The idempotent upload id is already associated with different file content',
+            { operation: 'FileService.uploadFile', fileId: requestedFileId },
+          )
+        }
+        return existing
+      }
+    }
+
     // Check for duplicates if not allowed
     if (!allowDuplicates) {
       const existing = await db
@@ -428,7 +469,7 @@ export class FileService {
     }
 
     // Generate unique file ID
-    const fileId = crypto.randomUUID()
+    const fileId = requestedFileId ?? crypto.randomUUID()
 
     // Sanitize filename
     const sanitized = sanitizeFilename(metadata.originalFileName)
@@ -437,7 +478,7 @@ export class FileService {
     const storagePath = generateStoragePath(
       item.masterId,
       item.revision,
-      fileId,
+      options.guard ? crypto.randomUUID() : fileId,
       1, // Initial version
       sanitized,
     )
@@ -504,14 +545,21 @@ export class FileService {
         isPrimaryModel = existingCadFiles.length === 0
       }
 
-      // A newly designated thumbnail replaces any previous one for this item
-      if (isItemThumbnail) {
-        await this.clearItemThumbnailFlag(itemId)
-      }
-
       // Insert file record
-      fileRecord = await db.transaction(async (tx) =>
-        recordFileEvent(
+      fileRecord = await db.transaction(async (tx) => {
+        await options.guard?.(tx)
+        const [owner] = await tx
+          .select({ designId: items.designId })
+          .from(items)
+          .where(eq(items.id, itemId))
+          .for('share')
+        if (!owner || owner.designId !== item.designId) {
+          throw new ConflictError(
+            'The item Design changed during upload. Refresh and retry.',
+          )
+        }
+        if (isItemThumbnail) await this.clearItemThumbnailFlag(itemId, tx)
+        return recordFileEvent(
           tx,
           FILE_UPLOADED,
           uploadedBy,
@@ -542,8 +590,8 @@ export class FileService {
               })
               .returning(),
           ),
-        ),
-      )
+        )
+      })
     } catch (error) {
       await this.discardOrphanedBlob(storagePath)
       throw error
@@ -573,7 +621,7 @@ export class FileService {
     }
 
     // Track file attachment in commit history
-    if (item.designId) {
+    if (item.designId && !skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(itemId)
@@ -588,35 +636,55 @@ export class FileService {
           }
         }
 
-        if (targetBranchId) {
-          await CommitService.create(
-            {
-              branchId: targetBranchId,
-              message: `File attached to ${item.itemNumber || 'item'}: ${metadata.originalFileName}`,
-              itemChanges: [
-                {
-                  itemId,
-                  changeType: 'modified',
-                  fieldChanges: [
-                    {
-                      fieldName: 'file_attached',
-                      fieldPath: 'files',
-                      oldValue: null,
-                      newValue: {
-                        fileId,
-                        fileName: metadata.originalFileName,
-                        fileSize: file.length,
-                        mimeType: metadata.mimeType,
-                        applicability: normalizedApplicability,
+        const historyBranchId = targetBranchId
+        if (historyBranchId) {
+          await db.transaction(async (tx) => {
+            const branch = await BranchService.getByIdForUpdate(
+              historyBranchId,
+              tx,
+            )
+            const [owner] = await tx
+              .select({ designId: items.designId })
+              .from(items)
+              .where(eq(items.id, itemId))
+              .for('share')
+            if (
+              !branch ||
+              !owner ||
+              owner.designId !== item.designId ||
+              branch.designId !== owner.designId
+            )
+              return
+            await CommitService.create(
+              {
+                branchId: historyBranchId,
+                message: `File attached to ${item.itemNumber || 'item'}: ${metadata.originalFileName}`,
+                itemChanges: [
+                  {
+                    itemId,
+                    changeType: 'modified',
+                    fieldChanges: [
+                      {
+                        fieldName: 'file_attached',
+                        fieldPath: 'files',
+                        oldValue: null,
+                        newValue: {
+                          fileId,
+                          fileName: metadata.originalFileName,
+                          fileSize: file.length,
+                          mimeType: metadata.mimeType,
+                          applicability: normalizedApplicability,
+                        },
+                        fieldCategory: 'attribute',
                       },
-                      fieldCategory: 'attribute',
-                    },
-                  ],
-                },
-              ],
-            },
-            uploadedBy,
-          )
+                    ],
+                  },
+                ],
+              },
+              uploadedBy,
+              tx,
+            )
+          })
         }
       } catch (error) {
         vaultLogger.warn(
@@ -970,19 +1038,71 @@ export class FileService {
   static async listItemFilesAtContext(
     itemId: string,
     context: FileVisibilityContext & {
+      commitId?: string
       selections?: Record<string, string>
     },
     includeDeleted: boolean = false,
   ): Promise<Array<FileRecord>> {
+    const placed = await this.getFileReadPlacement(itemId, context)
+    if (!placed) return []
+    const { placement, visibility, commit } = placed
+    const scope = and(
+      eq(vaultFiles.itemId, itemId),
+      commit
+        ? sql`${vaultFiles.uploadedAt} <= (SELECT created_at FROM commits WHERE id = ${commit.id})`
+        : undefined,
+    )
+    if (placement) {
+      const sourceBranch = vaultFileTransferPlacements.sourceBranchId
+      const historical = await db
+        .select({ file: vaultFiles, branchId: sourceBranch })
+        .from(vaultFiles)
+        .innerJoin(
+          vaultFileTransferPlacements,
+          eq(vaultFileTransferPlacements.fileId, vaultFiles.id),
+        )
+        .where(
+          and(
+            scope,
+            ...listedFileConditions({}, includeDeleted),
+            eq(vaultFileTransferPlacements.sourceExitCommitId, placement.id),
+            or(
+              isNull(sourceBranch),
+              eq(sourceBranch, placement.branchId),
+              visibility.branchId
+                ? eq(sourceBranch, visibility.branchId)
+                : undefined,
+            ),
+          ),
+        )
+        .orderBy(
+          desc(vaultFiles.uploadedAt),
+          desc(vaultFiles.fileVersion),
+          asc(vaultFiles.id),
+        )
+      const latest = new Map<string, number>()
+      for (const { file } of historical) {
+        latest.set(
+          file.fileName,
+          Math.max(file.fileVersion, latest.get(file.fileName) ?? 0),
+        )
+      }
+      const records = historical.map(({ file, branchId }) => ({
+        ...file,
+        branchId,
+        isLatestVersion: file.fileVersion === latest.get(file.fileName),
+      })) as Array<FileRecord>
+      return records.filter(
+        (file) =>
+          !context.selections ||
+          applicabilityMatches(file.applicability, context.selections),
+      )
+    }
+
     const files = await db
       .select()
       .from(vaultFiles)
-      .where(
-        and(
-          eq(vaultFiles.itemId, itemId),
-          ...listedFileConditions(context, includeDeleted),
-        ),
-      )
+      .where(and(scope, ...listedFileConditions(visibility, includeDeleted)))
       .orderBy(desc(vaultFiles.uploadedAt))
 
     const records = files as Array<FileRecord>
@@ -991,6 +1111,128 @@ export class FileService {
           applicabilityMatches(file.applicability, context.selections!),
         )
       : records
+  }
+
+  private static async getFileReadPlacement(
+    itemId: string,
+    context: FileVisibilityContext & { commitId?: string },
+  ) {
+    if (!context.commitId && !context.branchId && !context.mainBranchId) {
+      return { visibility: context }
+    }
+    const [item] = await db
+      .select({ masterId: items.masterId, designId: items.designId })
+      .from(items)
+      .where(eq(items.id, itemId))
+    if (!item) return null
+    const commit = context.commitId
+      ? await CommitService.getById(context.commitId)
+      : null
+    if (context.commitId && !commit) return null
+    if (
+      commit &&
+      (await VersionResolver.getItemAtCommit(item.masterId, commit.id))?.id !==
+        itemId
+    ) {
+      return null
+    }
+    const branchId =
+      commit?.branchId ?? context.branchId ?? context.mainBranchId
+    const branch = branchId ? await BranchService.getById(branchId) : null
+    if (!branch) return null
+    const designId = commit?.designId ?? branch.designId
+
+    if (commit || designId !== item.designId) {
+      const [placement] = await db
+        .select({
+          id: commits.id,
+          branchId: commits.branchId,
+          createdAt: commits.createdAt,
+        })
+        .from(itemVersions)
+        .innerJoin(items, eq(items.id, itemVersions.itemId))
+        .innerJoin(commits, eq(commits.id, itemVersions.commitId))
+        .innerJoin(
+          itemFieldChanges,
+          and(
+            eq(itemFieldChanges.itemVersionId, itemVersions.id),
+            eq(itemFieldChanges.fieldName, 'filePlacementSnapshot'),
+          ),
+        )
+        .where(
+          and(
+            eq(items.masterId, item.masterId),
+            eq(itemVersions.changeType, 'deleted'),
+            eq(commits.designId, designId),
+            commit
+              ? sql`${commits.createdAt} >= (SELECT created_at FROM commits WHERE id = ${commit.id})`
+              : sql`${commits.createdAt} >= (SELECT created_at FROM branches WHERE id = ${branch.id})`,
+            commit
+              ? sql`${commits.id} NOT IN (WITH RECURSIVE ${commitAncestorSetCte(commit.id)}
+                SELECT id FROM commit_ancestors)`
+              : undefined,
+          ),
+        )
+        .orderBy(
+          commit ? asc(commits.createdAt) : desc(commits.createdAt),
+          asc(commits.id),
+        )
+        .limit(1)
+      if (placement) return { placement, commit, visibility: { branchId } }
+      if (commit && designId !== item.designId) return null
+    }
+    const main =
+      designId === item.designId
+        ? await BranchService.getMainBranch(designId)
+        : null
+    return {
+      commit,
+      visibility: { branchId, mainBranchId: main?.id ?? context.mainBranchId },
+    }
+  }
+
+  /** Record every original File Version placement before changing its live branch. */
+  static async transferFilePlacements(
+    tx: TransactionClient,
+    files: ReadonlyArray<{ id: string; branchId: string | null }>,
+    context: {
+      sourceMainBranchId: string
+      destinationMainBranchId: string
+      sourceExitCommitId: string
+    },
+  ): Promise<void> {
+    const { sourceMainBranchId, destinationMainBranchId, sourceExitCommitId } =
+      context
+    const scoped = files.filter((file) => file.branchId !== null)
+    if (scoped.some((file) => file.branchId !== sourceMainBranchId)) {
+      throw new ConflictError(
+        'A File Version has an unsupported working-branch placement',
+      )
+    }
+    await tx.insert(vaultFileTransferPlacements).values(
+      files.map((file) => ({
+        fileId: file.id,
+        sourceBranchId: file.branchId,
+        sourceExitCommitId,
+      })),
+    )
+    if (scoped.length === 0) return
+    const moved = await tx
+      .update(vaultFiles)
+      .set({ branchId: destinationMainBranchId })
+      .where(
+        and(
+          eq(vaultFiles.branchId, sourceMainBranchId),
+          inArray(
+            vaultFiles.id,
+            scoped.map((file) => file.id),
+          ),
+        ),
+      )
+      .returning({ id: vaultFiles.id })
+    if (moved.length !== scoped.length) {
+      throw new ConflictError('A File Version changed branch during transfer')
+    }
   }
 
   /**
@@ -1197,7 +1439,14 @@ export class FileService {
   ): Promise<number> {
     const result = await (tx ?? db)
       .update(vaultFiles)
-      .set({ branchId: null })
+      .set({
+        branchId: null,
+        isCheckedOut: false,
+        checkedOutBy: null,
+        checkedOutAt: null,
+        checkoutGeneration: null,
+        checkoutExpiresAt: null,
+      })
       .where(eq(vaultFiles.branchId, branchId))
       .returning({ id: vaultFiles.id })
 
@@ -1297,7 +1546,11 @@ export class FileService {
   /**
    * Delete a file (soft delete)
    */
-  static async deleteFile(fileId: string, userId: string): Promise<void> {
+  static async deleteFile(
+    fileId: string,
+    userId: string,
+    options: { skipCommit?: boolean } = {},
+  ): Promise<void> {
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
@@ -1330,11 +1583,24 @@ export class FileService {
             deletedAt: new Date(),
             deletedBy: userId,
           })
-          .where(eq(vaultFiles.id, fileId))
+          .where(
+            and(
+              eq(vaultFiles.id, fileId),
+              eq(vaultFiles.itemId, file.itemId),
+              file.branchId === null
+                ? isNull(vaultFiles.branchId)
+                : eq(vaultFiles.branchId, file.branchId),
+              eq(vaultFiles.isCheckedOut, false),
+              checkoutFence(vaultFiles.checkoutGeneration),
+              isNull(vaultFiles.deletedAt),
+            ),
+          )
           .returning()
       ).at(0)
       if (!deleted) {
-        throw new NotFoundError('File', fileId, { operation: 'deleteFile' })
+        throw new ConflictError(
+          'The file changed or was checked out before deletion',
+        )
       }
       await recordFileEvent(tx, FILE_DELETED, userId, null, deleted)
     })
@@ -1350,7 +1616,7 @@ export class FileService {
     })
 
     // Track file removal in commit history
-    if (item?.designId) {
+    if (item?.designId && !options.skipCommit) {
       try {
         // Determine which branch to commit to
         const branchInfo = await ItemService.getItemBranchInfo(file.itemId)
@@ -1401,6 +1667,50 @@ export class FileService {
         )
       }
     }
+  }
+
+  /** Record a CAD tombstone and its audit history in the caller's transaction. */
+  static async deleteCadFile(
+    tx: TransactionClient,
+    expected: {
+      fileId: string
+      itemId: string
+      branchId: string
+      fileVersion: number
+    },
+    userId: string,
+  ) {
+    const [deleted] = await tx
+      .update(vaultFiles)
+      .set({ deletedAt: new Date(), deletedBy: userId })
+      .where(
+        and(
+          eq(vaultFiles.id, expected.fileId),
+          eq(vaultFiles.itemId, expected.itemId),
+          eq(vaultFiles.branchId, expected.branchId),
+          eq(vaultFiles.fileVersion, expected.fileVersion),
+          eq(vaultFiles.isLatestVersion, true),
+          eq(vaultFiles.isCheckedOut, false),
+          isNull(vaultFiles.deletedAt),
+        ),
+      )
+      .returning()
+    if (!deleted) {
+      throw new ConflictError(
+        'The CAD tombstone no longer matches an unlocked current File Version',
+        {
+          fileId: expected.fileId,
+        },
+      )
+    }
+    await recordFileEvent(tx, FILE_DELETED, userId, null, deleted)
+    await tx.insert(vaultFileHistory).values({
+      fileId: deleted.id,
+      action: 'delete',
+      performedBy: userId,
+      details: { originalFileName: deleted.originalFileName },
+    })
+    return deleted
   }
 
   /**
@@ -1479,159 +1789,116 @@ export class FileService {
     )
   }
 
-  /**
-   * Take the edit lock on a file row that is free and not deleted.
-   *
-   * `is_checked_out = false` and `deleted_at IS NULL` ride in the UPDATE's own
-   * WHERE, so the row's state at write time decides the winner. An empty
-   * `returning()` is an ordinary outcome — somebody else got there — which is
-   * why this answers `false` rather than throwing or using `takeFirst`.
-   */
-  private static async claimFileLock(
+  private static checkoutDeadline() {
+    return sql<Date>`clock_timestamp() + ${MAX_FILE_CHECKOUT_HOURS} * interval '1 hour'`
+  }
+
+  private static effectiveCheckoutDeadline() {
+    return sql<Date>`coalesce(${vaultFiles.checkoutExpiresAt}, ${vaultFiles.checkedOutAt} + ${MAX_FILE_CHECKOUT_HOURS} * interval '1 hour')`
+  }
+
+  static async checkOutFile(
     fileId: string,
     userId: string,
-  ): Promise<boolean> {
-    const claimed = await db
-      .update(vaultFiles)
-      .set({
-        isCheckedOut: true,
-        checkedOutBy: userId,
-        checkedOutAt: new Date(),
-      })
-      .where(
-        and(
-          eq(vaultFiles.id, fileId),
-          eq(vaultFiles.isCheckedOut, false),
-          isNull(vaultFiles.deletedAt),
-        ),
-      )
-      .returning({ id: vaultFiles.id })
-
-    return claimed.at(0) !== undefined
-  }
-
-  /**
-   * Unwind one file's checkout, but only while it is still expired.
-   *
-   * `forceReleaseLock` is the admin unlock: it clears whatever is there, which
-   * is right for a person pressing the button and wrong on this path. Between
-   * reading a stale lock and releasing it, another caller can claim the row
-   * fresh, and an unconditional clear would take that brand-new lock away —
-   * reintroducing, one layer down, the very overwrite this method exists to
-   * prevent. The age predicate is `cleanupExpiredCheckouts`' own, narrowed to
-   * a single row: a lock claimed since the read carries a `checked_out_at` of
-   * now, so it cannot match, and the release becomes a no-op instead of theft.
-   *
-   * The history entry matches what `forceReleaseLock(…, 'auto-expired')`
-   * wrote, so the audit trail for an auto-expiry is unchanged.
-   */
-  private static async releaseExpiredLock(
-    fileId: string,
-    releasedBy: string,
-  ): Promise<boolean> {
-    const cutoff = new Date(
-      Date.now() - MAX_FILE_CHECKOUT_HOURS * 60 * 60 * 1000,
-    )
-
-    const released = await db
-      .update(vaultFiles)
-      .set({
-        isCheckedOut: false,
-        checkedOutBy: null,
-        checkedOutAt: null,
-      })
-      .where(
-        and(
-          eq(vaultFiles.id, fileId),
-          eq(vaultFiles.isCheckedOut, true),
-          lt(vaultFiles.checkedOutAt, cutoff),
-        ),
-      )
-      .returning({ id: vaultFiles.id })
-
-    if (!released.at(0)) return false
-
-    await this.logAction({
-      fileId,
-      action: 'auto-expired',
-      performedBy: releasedBy,
-      details: { reason: 'auto-expired' },
-    })
-
-    return true
-  }
-
-  /**
-   * Check out a file (lock for editing)
-   *
-   * The claim is a compare-and-set, not a decision taken from a SELECT moments
-   * earlier. It used to be the latter: read the row, conclude in JavaScript
-   * that nobody held it, then `UPDATE … WHERE id = $1` unconditionally. Two
-   * callers reaching that read together both concluded the file was free and
-   * both wrote, and the second silently overwrote the first — two people
-   * holding the same exclusive lock on a binary CAD file, which is precisely
-   * the lost work check-out exists to prevent. Nothing surfaced it: the loser
-   * got a 200 and a lock they did not have.
-   *
-   * Same shape as `CheckoutService.claimExistingCheckout` for item checkouts,
-   * down to the two passes. The second pass exists for two states only — an
-   * expired lock this call has just unwound, and a lock released between the
-   * first claim and the read that followed it. Spinning against live
-   * contention would turn a 423 into a hang.
-   */
-  static async checkOutFile(fileId: string, userId: string): Promise<void> {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const file = await this.getFileMetadata(fileId)
-
-      if (!file) {
-        throw new NotFoundError('File', fileId)
+    guard?: (tx: TransactionClient) => Promise<void>,
+    onAcquired?: (tx: TransactionClient, generation: string) => Promise<void>,
+    scope?: Pick<FileRecord, 'itemId' | 'branchId'>,
+  ) {
+    const result = await db.transaction(async (tx) => {
+      await guard?.(tx)
+      const [file] = await tx
+        .select()
+        .from(vaultFiles)
+        .where(eq(vaultFiles.id, fileId))
+        .for('update')
+      if (!file) throw new NotFoundError('File', fileId)
+      if (
+        scope &&
+        (file.itemId !== scope.itemId || file.branchId !== scope.branchId)
+      ) {
+        throw new ConflictError('File changed item or branch before checkout')
       }
-
-      if (file.deletedAt) {
-        throw new ValidationError('Cannot check out a deleted file')
+      if (file.deletedAt || !file.isLatestVersion) {
+        throw new ValidationError(
+          'Cannot check out a deleted or superseded file',
+        )
       }
-
-      if (file.isCheckedOut) {
-        // Only an expired lock may be taken off its holder.
-        if (!FileService.isLockExpired(file.checkedOutAt)) {
-          await FileService.refuseLockedByAnother(fileId, file.checkedOutBy)
-        }
-        if (!(await FileService.releaseExpiredLock(fileId, userId))) {
-          // Somebody else unwound it first, or re-took it fresh. Either way
-          // the read above is stale — go round and decide against the truth.
-          continue
-        }
-      }
-
-      if (await FileService.claimFileLock(fileId, userId)) {
-        // Logged only on a real claim: a checkout entry for a caller who
-        // never held the lock is a lie in the file's history.
-        await this.logAction({
-          fileId,
-          action: 'checkout',
-          performedBy: userId,
-          details: {
-            originalFileName: file.originalFileName,
-          },
+      const [claimed] = await tx
+        .update(vaultFiles)
+        .set({
+          isCheckedOut: true,
+          checkedOutBy: userId,
+          checkedOutAt: sql`clock_timestamp()`,
+          checkoutGeneration: nextCheckoutGeneration,
+          checkoutExpiresAt: this.checkoutDeadline(),
         })
-        return
+        .where(
+          and(
+            eq(vaultFiles.id, fileId),
+            checkoutFence(
+              vaultFiles.checkoutGeneration,
+              file.checkoutGeneration,
+            ),
+            or(
+              eq(vaultFiles.isCheckedOut, false),
+              sql`${this.effectiveCheckoutDeadline()} <= clock_timestamp()`,
+            ),
+          ),
+        )
+        .returning()
+      if (!claimed) {
+        if (!guard && file.checkedOutBy === userId && file.checkoutGeneration) {
+          return { file, claimed: file }
+        }
+        return { file }
       }
-    }
-
-    // Two passes and the lock is still not ours. Name whoever holds it now,
-    // or say the row was contended throughout. What must never happen is
-    // returning as though the checkout had succeeded.
-    const settled = await this.getFileMetadata(fileId)
-    if (settled?.isCheckedOut) {
-      await FileService.refuseLockedByAnother(fileId, settled.checkedOutBy)
-    }
-    throw new ResourceLockedError(
-      'File',
-      'contended by concurrent checkouts; try again',
-      { operation: 'FileService.checkOutFile', fileId },
-    )
+      if (onAcquired && claimed.checkoutGeneration) {
+        await onAcquired(tx, claimed.checkoutGeneration)
+      }
+      if (file.isCheckedOut) {
+        await tx.insert(vaultFileHistory).values({
+          fileId,
+          action: 'auto-expired',
+          performedBy: userId,
+          details: { reason: 'auto-expired' },
+        })
+      }
+      await tx.insert(vaultFileHistory).values({
+        fileId,
+        action: 'checkout',
+        performedBy: userId,
+        details: { originalFileName: file.originalFileName },
+      })
+      return { file, claimed }
+    })
+    if (result.claimed) return result.claimed
+    return this.refuseLockedByAnother(fileId, result.file.checkedOutBy)
   }
 
+  static async renewCheckout(
+    fileId: string,
+    userId: string,
+    generation: string,
+  ) {
+    const [renewed] = await db
+      .update(vaultFiles)
+      .set({ checkoutExpiresAt: this.checkoutDeadline() })
+      .where(
+        and(
+          eq(vaultFiles.id, fileId),
+          eq(vaultFiles.checkedOutBy, userId),
+          eq(vaultFiles.isCheckedOut, true),
+          eq(vaultFiles.isLatestVersion, true),
+          isNull(vaultFiles.deletedAt),
+          checkoutFence(vaultFiles.checkoutGeneration, generation),
+          sql`${this.effectiveCheckoutDeadline()} > clock_timestamp()`,
+        ),
+      )
+      .returning({ checkoutExpiresAt: vaultFiles.checkoutExpiresAt })
+    if (!renewed)
+      throw new ConflictError('File checkout generation changed or expired')
+    return renewed
+  }
   /**
    * Retire the current head of a file's version chain, inside the caller's
    * transaction, and say whether this caller is the one who retired it.
@@ -1668,6 +1935,8 @@ export class FileService {
         isCheckedOut: false,
         checkedOutBy: null,
         checkedOutAt: null,
+        checkoutGeneration: null,
+        checkoutExpiresAt: null,
       })
       .where(
         and(
@@ -1714,14 +1983,54 @@ export class FileService {
     userId: string,
     newFileData?: Buffer,
     metadata?: FileUploadMetadata,
+    options: {
+      newFileId?: string
+      generation?: string
+      guard?: (tx: TransactionClient) => Promise<void>
+    } = {},
   ): Promise<FileRecord | null> {
+    // The new-version id is stable within a CAD check-in session. If a prior
+    // attempt committed the version but lost its response, return that row.
+    if (options.newFileId) {
+      const applied = await this.getFileMetadata(options.newFileId)
+      if (applied) {
+        const submittedHash = newFileData ? generateFileHash(newFileData) : null
+        if (
+          applied.isLatestVersion &&
+          !applied.deletedAt &&
+          submittedHash !== null &&
+          applied.fileHash === submittedHash
+        ) {
+          return applied
+        }
+        throw new ConflictError(
+          'The idempotent check-in id is already associated with different file content',
+          { operation: 'FileService.checkInFile', fileId: options.newFileId },
+        )
+      }
+    }
+
     const file = await this.getFileMetadata(fileId)
 
     if (!file) {
       throw new NotFoundError('File', fileId)
     }
 
+    if (
+      await db.transaction((tx) =>
+        releasedCheckout(
+          tx,
+          fileId,
+          userId,
+          'file-checkin',
+          options.generation,
+        ),
+      )
+    )
+      return null
     if (!file.isCheckedOut) {
+      if (options.generation)
+        throw new ConflictError('File checkout generation is no longer held')
       throw new ValidationError('File is not checked out')
     }
 
@@ -1729,10 +2038,18 @@ export class FileService {
       throw new PermissionDeniedError('file', 'check in')
     }
 
+    assertCheckoutGeneration(
+      file.checkoutGeneration ?? null,
+      options.generation,
+    )
     let newVersion: FileRecord | null = null
+    // A check-in is a content version only when the bytes actually differ.
+    // Compute the digest once, on the server; a byte-identical save releases
+    // the lock without manufacturing another immutable File Version.
+    const submittedHash =
+      newFileData && metadata ? generateFileHash(newFileData) : null
 
-    // If new file data provided, create new version
-    if (newFileData && metadata) {
+    if (newFileData && metadata && submittedHash !== file.fileHash) {
       if (!validateFileSize(newFileData.length)) {
         throw new FileTooLargeError(100 * 1024 * 1024, newFileData.length)
       }
@@ -1775,13 +2092,13 @@ export class FileService {
 
       // Create new version
       const newVersionNumber = file.fileVersion + 1
-      const newFileId = crypto.randomUUID()
-      const fileHash = await generateFileHash(newFileData)
+      const newFileId = options.newFileId ?? crypto.randomUUID()
+      const fileHash = submittedHash!
       const sanitized = sanitizeFilename(stored.originalFileName)
       const storagePath = generateStoragePath(
         item.masterId,
         item.revision,
-        newFileId,
+        options.guard ? crypto.randomUUID() : newFileId,
         newVersionNumber,
         sanitized,
       )
@@ -1804,68 +2121,81 @@ export class FileService {
       // chain is a state no reader models: `listItemFiles` shows the file
       // twice, `listFileVersions` reports a duplicated version number, and
       // which bytes an item's "current" drawing means depends on row order.
-      const newRecord = await db.transaction(async (tx) => {
-        // The ownership precondition read above rides into the WHERE with the
-        // chain-head predicate: the lock must still be ours at write time, not
-        // merely have been ours when we looked.
-        const won = await FileService.demoteLatestVersion(
-          tx,
-          fileId,
-          eq(vaultFiles.checkedOutBy, userId),
-        )
-        if (!won) return null
+      const newRecord = await db
+        .transaction(async (tx) => {
+          await options.guard?.(tx)
+          // The ownership precondition read above rides into the WHERE with the
+          // chain-head predicate: the lock must still be ours at write time, not
+          // merely have been ours when we looked.
+          const won = await FileService.demoteLatestVersion(
+            tx,
+            fileId,
+            sql`${eq(vaultFiles.checkedOutBy, userId)} AND ${checkoutFence(vaultFiles.checkoutGeneration, options.generation)} AND ${this.effectiveCheckoutDeadline()} > clock_timestamp()`,
+          )
+          if (!won) return null
+          await recordCheckoutRelease(
+            tx,
+            fileId,
+            userId,
+            'file-version',
+            options.generation ?? null,
+          )
 
-        // Insert new version record (preserve branchId from original file)
-        return recordFileEvent(
-          tx,
-          FILE_CHECKED_IN,
-          userId,
-          fileId,
-          takeFirst(
-            await tx
-              .insert(vaultFiles)
-              .values({
-                id: newFileId,
-                itemId: file.itemId,
-                branchId: file.branchId,
-                fileName: sanitized,
-                originalFileName: stored.originalFileName,
-                fileSize: newFileData.length,
-                mimeType: stored.mimeType,
-                fileHash,
-                storageType: (process.env.VAULT_TYPE as string) || 'local',
-                storagePath,
-                fileVersion: newVersionNumber,
-                isLatestVersion: true,
-                isCheckedOut: false,
-                uploadedBy: userId,
-                metadata: { ...extractedMetadata, ...stored },
-                applicability: file.applicability,
-                // The category rides the version chain. A manual category is a
-                // person's answer about the file's role, which a new revision of
-                // the same file does not change; an auto category is re-detected,
-                // since the replacement may be a different kind of file entirely.
-                fileCategory:
-                  file.categorySource === 'manual'
-                    ? file.fileCategory
-                    : detectFileCategory(
-                        stored.originalFileName,
-                        stored.mimeType,
-                      ),
-                categorySource: file.categorySource,
-                // Carry the thumbnail designation onto the new version, but only if
-                // the replacement is still a usable image
-                isItemThumbnail:
-                  file.isItemThumbnail &&
-                  isThumbnailableImage(
-                    stored.originalFileName,
-                    stored.mimeType,
-                  ),
-              })
-              .returning(),
-          ),
-        )
-      })
+          // Insert new version record (preserve branchId from original file)
+          return recordFileEvent(
+            tx,
+            FILE_CHECKED_IN,
+            userId,
+            fileId,
+            takeFirst(
+              await tx
+                .insert(vaultFiles)
+                .values({
+                  id: newFileId,
+                  itemId: file.itemId,
+                  branchId: file.branchId,
+                  fileName: sanitized,
+                  originalFileName: stored.originalFileName,
+                  fileSize: newFileData.length,
+                  mimeType: stored.mimeType,
+                  fileHash,
+                  storageType: (process.env.VAULT_TYPE as string) || 'local',
+                  storagePath,
+                  fileVersion: newVersionNumber,
+                  isLatestVersion: true,
+                  isCheckedOut: false,
+                  uploadedBy: userId,
+                  metadata: { ...extractedMetadata, ...stored },
+                  applicability: file.applicability,
+                  // The category rides the version chain. A manual category is a
+                  // person's answer about the file's role, which a new revision of
+                  // the same file does not change; an auto category is re-detected,
+                  // since the replacement may be a different kind of file entirely.
+                  fileCategory:
+                    file.categorySource === 'manual'
+                      ? file.fileCategory
+                      : detectFileCategory(
+                          stored.originalFileName,
+                          stored.mimeType,
+                        ),
+                  categorySource: file.categorySource,
+                  // Carry the thumbnail designation onto the new version, but only if
+                  // the replacement is still a usable image
+                  isItemThumbnail:
+                    file.isItemThumbnail &&
+                    isThumbnailableImage(
+                      stored.originalFileName,
+                      stored.mimeType,
+                    ),
+                })
+                .returning(),
+            ),
+          )
+        })
+        .catch(async (error: unknown) => {
+          if (options.guard) await this.discardOrphanedBlob(storagePath)
+          throw error
+        })
 
       if (!newRecord) {
         await FileService.discardOrphanedBlob(storagePath)
@@ -1877,28 +2207,74 @@ export class FileService {
 
       newVersion = newRecord as FileRecord
     } else {
-      // Just unlock without new version
-      await db
-        .update(vaultFiles)
-        .set({
-          isCheckedOut: false,
-          checkedOutBy: null,
-          checkedOutAt: null,
+      // No new version is needed when the submitted bytes match the current
+      // head (or when the caller checks in without uploading). Release only
+      // the lock we still own; a concurrent supersede/unlock must not be
+      // overwritten by this stale request.
+      await db.transaction(async (tx) => {
+        await options.guard?.(tx)
+        const [released] = await tx
+          .update(vaultFiles)
+          .set({
+            isCheckedOut: false,
+            checkedOutBy: null,
+            checkedOutAt: null,
+            checkoutGeneration: null,
+            checkoutExpiresAt: null,
+          })
+          .where(
+            and(
+              eq(vaultFiles.id, fileId),
+              eq(vaultFiles.isLatestVersion, true),
+              eq(vaultFiles.isCheckedOut, true),
+              eq(vaultFiles.checkedOutBy, userId),
+              checkoutFence(vaultFiles.checkoutGeneration, options.generation),
+              sql`${this.effectiveCheckoutDeadline()} > clock_timestamp()`,
+            ),
+          )
+          .returning({ id: vaultFiles.id })
+        if (!released) {
+          if (
+            await releasedCheckout(
+              tx,
+              fileId,
+              userId,
+              'file-checkin',
+              options.generation,
+            )
+          )
+            return
+          throw new ConflictError('File checkout generation changed or expired')
+        }
+        await recordCheckoutRelease(
+          tx,
+          fileId,
+          userId,
+          'file-checkin',
+          options.generation ?? null,
+        )
+        await tx.insert(vaultFileHistory).values({
+          fileId,
+          action: 'checkin',
+          performedBy: userId,
+          details: {
+            originalFileName: file.originalFileName,
+            newVersion: null,
+          },
         })
-        .where(eq(vaultFiles.id, fileId))
+      })
+      return null
     }
 
-    // Log checkin action
     await this.logAction({
       fileId,
       action: 'checkin',
       performedBy: userId,
       details: {
         originalFileName: file.originalFileName,
-        newVersion: newVersion ? newVersion.fileVersion : null,
+        newVersion: newVersion.fileVersion,
       },
     })
-
     return newVersion
   }
 
@@ -2532,7 +2908,9 @@ export class FileService {
 
     return {
       isLocked: true,
-      isExpired: FileService.isLockExpired(file.checkedOutAt),
+      isExpired: file.checkoutExpiresAt
+        ? new Date(file.checkoutExpiresAt).getTime() <= Date.now()
+        : FileService.isLockExpired(file.checkedOutAt),
       lockedBy: {
         id: file.checkedOutBy,
         name: user?.name ?? 'Unknown User',
@@ -2558,50 +2936,89 @@ export class FileService {
   static async forceReleaseLock(
     fileId: string,
     releasedBy: string,
-    reason: string = 'force-unlock',
+    expected: { ownerId: string | null; generation?: string | null },
   ): Promise<void> {
-    await db
-      .update(vaultFiles)
-      .set({
-        isCheckedOut: false,
-        checkedOutBy: null,
-        checkedOutAt: null,
+    await db.transaction(async (tx) => {
+      const [released] = await tx
+        .update(vaultFiles)
+        .set({
+          isCheckedOut: false,
+          checkedOutBy: null,
+          checkedOutAt: null,
+          checkoutGeneration: null,
+          checkoutExpiresAt: null,
+        })
+        .where(
+          and(
+            eq(vaultFiles.id, fileId),
+            eq(vaultFiles.isCheckedOut, true),
+            expected.ownerId === null
+              ? isNull(vaultFiles.checkedOutBy)
+              : eq(vaultFiles.checkedOutBy, expected.ownerId),
+            checkoutFence(vaultFiles.checkoutGeneration, expected.generation),
+          ),
+        )
+        .returning({ id: vaultFiles.id })
+      if (!released)
+        throw new ConflictError('File checkout changed before force-unlock')
+      await tx.insert(vaultFileHistory).values({
+        fileId,
+        action: 'admin-force-unlock',
+        performedBy: releasedBy,
+        details: { reason: 'admin-force-unlock' },
       })
-      .where(eq(vaultFiles.id, fileId))
-
-    await this.logAction({
-      fileId,
-      action: reason,
-      performedBy: releasedBy,
-      details: { reason },
     })
   }
 
-  /**
-   * Release all expired file checkout locks. Returns number of locks released.
-   */
   static async cleanupExpiredCheckouts(): Promise<number> {
-    const maxMs = MAX_FILE_CHECKOUT_HOURS * 60 * 60 * 1000
-    const cutoff = new Date(Date.now() - maxMs)
-
-    const expired = await db
-      .update(vaultFiles)
-      .set({
-        isCheckedOut: false,
-        checkedOutBy: null,
-        checkedOutAt: null,
+    const expired = sql`${this.effectiveCheckoutDeadline()} <= clock_timestamp()`
+    let total = 0
+    for (;;) {
+      const count = await db.transaction(async (tx) => {
+        const candidates = await tx
+          .select({
+            id: vaultFiles.id,
+            generation: vaultFiles.checkoutGeneration,
+          })
+          .from(vaultFiles)
+          .where(and(eq(vaultFiles.isCheckedOut, true), expired))
+          .orderBy(vaultFiles.id)
+          .limit(250)
+          .for('update', { skipLocked: true })
+        if (candidates.length === 0) return 0
+        const released = await tx
+          .update(vaultFiles)
+          .set({
+            isCheckedOut: false,
+            checkedOutBy: null,
+            checkedOutAt: null,
+            checkoutGeneration: null,
+            checkoutExpiresAt: null,
+          })
+          .where(
+            and(
+              eq(vaultFiles.isCheckedOut, true),
+              expired,
+              or(
+                ...candidates.map((row) =>
+                  and(
+                    eq(vaultFiles.id, row.id),
+                    checkoutFence(
+                      vaultFiles.checkoutGeneration,
+                      row.generation,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+          .returning({ id: vaultFiles.id })
+        return released.length
       })
-      .where(
-        and(
-          eq(vaultFiles.isCheckedOut, true),
-          lt(vaultFiles.checkedOutAt, cutoff),
-        ),
-      )
-      .returning()
-
-    return expired.length
+      total += count
+      if (count < 250) return total
+    }
   }
-
   /**
    * List all versions of a file
    * Finds the file, then queries all versions with the same fileName and itemId
@@ -2836,6 +3253,8 @@ export class FileService {
         isCheckedOut: vaultFiles.isCheckedOut,
         checkedOutBy: vaultFiles.checkedOutBy,
         checkedOutAt: vaultFiles.checkedOutAt,
+        checkoutGeneration: vaultFiles.checkoutGeneration,
+        checkoutExpiresAt: vaultFiles.checkoutExpiresAt,
         uploadedBy: vaultFiles.uploadedBy,
         uploadedAt: vaultFiles.uploadedAt,
         metadata: vaultFiles.metadata,

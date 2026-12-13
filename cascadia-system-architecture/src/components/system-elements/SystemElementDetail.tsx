@@ -124,7 +124,11 @@ interface SystemElementDetailProps {
   defaultDesignId?: string
   /** The branch a new element is created on, when the caller was viewing one. */
   defaultBranchId?: string
-  onSave: (element: SystemElement, branchId?: string) => Promise<void>
+  onSave: (
+    element: SystemElement,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onDelete?: () => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
@@ -243,13 +247,17 @@ export function SystemElementDetail({
     context,
     editContext,
   })
+  const portCheckoutRequired =
+    context.type === 'branch' ||
+    Boolean(editContext?.branchType && editContext.branchType !== 'main') ||
+    (editLock.status?.isCheckedOut ?? Boolean(editContext?.checkedOutBy))
 
   const handleEdit = async () => {
     if (needsCheckout) {
       setIsCheckoutDialogOpen(true)
       return
     }
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -283,7 +291,7 @@ export function SystemElementDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave(element, branchId)
+    await onSave(element, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       if (editLock.heldByMe) {
         try {
@@ -647,7 +655,16 @@ export function SystemElementDetail({
                       .filter(Boolean)
                       .join(' ')}
                     ports={currentElement.ports ?? []}
-                    isEditable={isEditable}
+                    branchId={
+                      context.type === 'branch' ? context.branchId : undefined
+                    }
+                    getCheckoutGeneration={editLock.getGeneration}
+                    requiresCheckout={portCheckoutRequired}
+                    isEditable={
+                      isEditable &&
+                      !editLock.lockedByOther &&
+                      (!currentElement.designId || editContext !== null)
+                    }
                   />
                   <SystemElementLinksPanel
                     kind="children"

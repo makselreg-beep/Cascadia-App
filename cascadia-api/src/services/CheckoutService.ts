@@ -11,6 +11,7 @@ import {
 } from 'drizzle-orm'
 import { z } from 'zod'
 import { BRANCH_TYPES } from '@cascadia/commons/versioning/branch-types'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { db } from '../db'
 import {
   ITEM_CHECKED_IN,
@@ -38,7 +39,14 @@ import { RevisionService } from './RevisionService'
 import { ThreadCacheService } from './ThreadCacheService'
 import { VersionResolver } from './VersionResolver'
 import { expandSourceFieldChanges } from './software-source-changes'
-import { publishCheckoutEvent } from './checkout-locks'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  nextCheckoutGeneration,
+  publishCheckoutEvent,
+  recordCheckoutRelease,
+  releasedCheckout,
+} from './checkout-locks'
 import type { TransactionClient } from '../db'
 import type { commits } from '../db/schema'
 import type { FieldChange } from './CommitService'
@@ -97,6 +105,7 @@ const ignoreFields = [
   'isCurrent',
   'lockedBy',
   'lockedAt',
+  'lockGeneration',
   'isDeleted',
   'deletedAt',
   'deletedBy',
@@ -255,6 +264,7 @@ export const checkoutSchema = z.object({
 })
 
 export const saveChangesSchema = z.object({
+  checkoutGeneration: checkoutGenerationSchema.optional(),
   branchId: z.string().uuid(),
   itemId: z.string().uuid(),
   changes: z.record(z.string(), z.unknown()),
@@ -300,8 +310,9 @@ async function getChangeOrderService() {
  * change order's workflow, and a workspace, or a branch whose change order
  * was deleted, has no workflow to ask.
  */
-async function assertBranchAcceptsNewItems(
+export async function assertBranchAcceptsNewItems(
   branch: typeof branches.$inferSelect,
+  tx?: TransactionClient,
 ): Promise<void> {
   if (
     branch.branchType !== BRANCH_TYPES.changeOrder ||
@@ -313,6 +324,7 @@ async function assertBranchAcceptsNewItems(
     await import('../lifecycles/LifecycleInstanceService')
   const instance = await LifecycleInstanceService.getInstanceByItemId(
     branch.changeOrderItemId,
+    tx,
   )
 
   if (instance?.scopeLocked) {
@@ -344,7 +356,7 @@ export class CheckoutService {
   private static async refuseLockedByAnother(
     holderId: string,
     itemMasterId: string,
-    client: TransactionClient | typeof db = db,
+    client: TransactionClient,
   ): Promise<never> {
     const holder = await client
       .select({ name: users.name, email: users.email })
@@ -360,78 +372,115 @@ export class CheckoutService {
   }
 
   /**
-   * Take the lock on a `branch_items` row that already exists.
+   * Acquire a checkout inside the caller's transaction. The caller must
+   * enforce access, main-branch policy and ECO scope, and supply a resolved
+   * base version only when creating a tracking row is allowed. ECO
+   * registration for a new tracking row belongs to the caller.
    *
-   * The claim is a compare-and-set: the UPDATE carries
-   * `checkedOutBy IS NULL` in its WHERE, so the database decides who wins
-   * rather than a SELECT taken moments earlier. An empty `returning()` is a
-   * legitimate outcome — somebody else got there — which is why this reads it
-   * with `.at(0)` and not `takeFirst`.
-   *
-   * The loop exists for one case only: losing the CAS to a caller who then
-   * checked the item straight back in, leaving the row free again. Two passes,
-   * then stop. Spinning against real contention would turn a 409 into a hang,
-   * and the second failure is answered by naming whoever holds it now.
+   * @internal
    */
-  private static async claimExistingCheckout(
-    branchId: string,
-    itemMasterId: string,
+  static async acquireCheckoutInTx(
+    tx: TransactionClient,
+    { branchId, itemMasterId }: CheckoutInput,
     userId: string,
-    designId: string,
-  ): Promise<typeof branchItems.$inferSelect> {
-    const read = async () =>
-      db
+    baseItemId?: string,
+  ): Promise<
+    | {
+        status: 'acquired'
+        row: typeof branchItems.$inferSelect
+        createdTracking: boolean
+      }
+    | { status: 'alreadyHeld'; row: typeof branchItems.$inferSelect }
+  > {
+    const branch = await this.assertBranchCheckoutOpen(tx, branchId)
+    const predicate = and(
+      eq(branchItems.branchId, branchId),
+      eq(branchItems.itemMasterId, itemMasterId),
+    )
+
+    // A writer that populated the key without taking the branch lock can
+    // win the insert. Read its row on the next pass and apply the same fence.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const [row] = await tx
         .select()
         .from(branchItems)
-        .where(
-          and(
-            eq(branchItems.branchId, branchId),
-            eq(branchItems.itemMasterId, itemMasterId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows.at(0))
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const row = await read()
-      if (!row) {
+        .where(predicate)
+        .for('update')
+      if (row?.checkedOutBy === userId) return { status: 'alreadyHeld', row }
+      if (row?.checkedOutBy) {
+        await this.refuseLockedByAnother(row.checkedOutBy, itemMasterId, tx)
+      }
+      const checkoutItemId = row
+        ? (row.currentItemId ?? row.baseItemId)
+        : baseItemId
+      if (!checkoutItemId) {
         throw new NotFoundError('Item', itemMasterId, { operation: 'checkout' })
       }
-      // Already ours: a double-click is not a conflict.
-      if (row.checkedOutBy === userId) return row
-      if (row.checkedOutBy) {
-        await this.refuseLockedByAnother(row.checkedOutBy, itemMasterId)
+
+      // The caller may have resolved the base before opening this transaction.
+      // Keep its Design stable from validation through the claim and event.
+      const [checkoutItem] = await tx
+        .select({ designId: items.designId })
+        .from(items)
+        .where(
+          and(eq(items.id, checkoutItemId), eq(items.masterId, itemMasterId)),
+        )
+        .for('share')
+      if (!checkoutItem || checkoutItem.designId !== branch.designId) {
+        throw new ValidationError(
+          'The checkout item no longer belongs to the Design of this branch',
+        )
       }
 
-      const won = await db.transaction(async (tx) => {
-        const claimed = await tx
-          .update(branchItems)
-          .set({ checkedOutBy: userId, checkedOutAt: new Date() })
-          .where(
-            and(eq(branchItems.id, row.id), isNull(branchItems.checkedOutBy)),
-          )
-          .returning()
-        const winner = claimed.at(0)
-        if (winner) {
-          await publishCheckoutEvent(
-            tx,
-            ITEM_CHECKED_OUT,
-            winner,
-            branchId,
-            designId,
-            userId,
-          )
-        }
-        return winner
-      })
-      if (won) return won
+      const claim = {
+        checkedOutBy: userId,
+        checkedOutAt: new Date(),
+        checkoutGeneration: nextCheckoutGeneration,
+      }
+      const [claimed] = row
+        ? await tx
+            .update(branchItems)
+            .set(claim)
+            .where(
+              and(
+                predicate,
+                eq(branchItems.id, row.id),
+                isNull(branchItems.checkedOutBy),
+                checkoutFence(
+                  branchItems.checkoutGeneration,
+                  row.checkoutGeneration,
+                ),
+              ),
+            )
+            .returning()
+        : await tx
+            .insert(branchItems)
+            .values({
+              ...claim,
+              branchId,
+              itemMasterId,
+              currentItemId: baseItemId,
+              baseItemId,
+              changeType: null,
+            })
+            .onConflictDoNothing({
+              target: [branchItems.branchId, branchItems.itemMasterId],
+            })
+            .returning()
+
+      if (claimed) {
+        await publishCheckoutEvent(
+          tx,
+          ITEM_CHECKED_OUT,
+          claimed,
+          branchId,
+          branch.designId,
+          userId,
+        )
+        return { status: 'acquired', row: claimed, createdTracking: !row }
+      }
     }
 
-    const settled = await read()
-    if (settled?.checkedOutBy === userId) return settled
-    if (settled?.checkedOutBy) {
-      await this.refuseLockedByAnother(settled.checkedOutBy, itemMasterId)
-    }
     throw new ResourceLockedError(
       'Item',
       'contended by concurrent checkouts; try again',
@@ -520,91 +569,35 @@ export class CheckoutService {
       )
       .limit(1)
 
-    // The row exists: claiming it is a compare-and-set, not a decision taken
-    // from the SELECT above. That read is a hint — between it and the write,
-    // another caller can take the lock — and an unguarded UPDATE would simply
-    // overwrite them, handing the same exclusive checkout to two people.
-    if (existingBranchItem[0]) {
-      return await this.claimExistingCheckout(
-        validated.branchId,
+    let baseItemId: string | undefined
+    if (!existingBranchItem[0]) {
+      // Resolve the base and scope policy before taking a transaction slot.
+      await assertBranchAcceptsNewItems(branch)
+      const releasedItem = await VersionResolver.getReleasedVersion(
         validated.itemMasterId,
-        userId,
         branch.designId,
       )
-    }
-
-    // Bringing a new item onto the branch - scope has to still be open
-    await assertBranchAcceptsNewItems(branch)
-
-    // No branchItem exists - get the current released version
-    const releasedItem = await VersionResolver.getReleasedVersion(
-      validated.itemMasterId,
-      branch.designId,
-    )
-    if (!releasedItem) {
-      throw new NotFoundError('Item', validated.itemMasterId, {
-        operation: 'checkout',
-      })
-    }
-
-    // Create branchItem entry. `onConflictDoNothing` rather than a bare
-    // insert: two callers reaching the check above at the same time both find
-    // no row, and `branch_items_unique` would turn the loser's insert into a
-    // raw 23505 — a 500 with a constraint name in it, for what is really "the
-    // other tab got there first".
-    const created = await db.transaction(async (tx) => {
-      const branchItem = await tx
-        .insert(branchItems)
-        .values({
-          branchId: validated.branchId,
-          itemMasterId: validated.itemMasterId,
-          currentItemId: releasedItem.id, // Start with the released version
-          baseItemId: releasedItem.id, // Base for diff calculation
-          changeType: null, // No changes yet
-          checkedOutBy: userId,
-          checkedOutAt: new Date(),
+      if (!releasedItem) {
+        throw new NotFoundError('Item', validated.itemMasterId, {
+          operation: 'checkout',
         })
-        .onConflictDoNothing({
-          target: [branchItems.branchId, branchItems.itemMasterId],
-        })
-        .returning()
-      const row = branchItem.at(0)
-      if (row) {
-        await publishCheckoutEvent(
-          tx,
-          ITEM_CHECKED_OUT,
-          row,
-          validated.branchId,
-          branch.designId,
-          userId,
-        )
       }
-      return row
-    })
-    if (!created) {
-      // Lost the insert. The row now exists and belongs to whoever won, so
-      // resolve against it exactly as the update path does — and do not
-      // register the branch change: that is the winner's to do, and doing it
-      // twice would be two callers racing on the affected-items list as well.
-      return await this.claimExistingCheckout(
-        validated.branchId,
-        validated.itemMasterId,
-        userId,
-        branch.designId,
-      )
+      baseItemId = releasedItem.id
     }
 
-    // Record it on the owning change order, so what merges and what
-    // reviewers see stay the same set
-    const ChangeOrderService = await getChangeOrderService()
-    await ChangeOrderService.registerBranchChange(
-      branch.id,
-      validated.itemMasterId,
-      releasedItem.id,
-      userId,
+    const result = await db.transaction((tx) =>
+      this.acquireCheckoutInTx(tx, validated, userId, baseItemId),
     )
-
-    return created
+    if (result.status === 'acquired' && result.createdTracking) {
+      const ChangeOrderService = await getChangeOrderService()
+      await ChangeOrderService.registerBranchChange(
+        branch.id,
+        validated.itemMasterId,
+        result.row.baseItemId,
+        userId,
+      )
+    }
+    return result.row
   }
 
   /**
@@ -638,7 +631,35 @@ export class CheckoutService {
     branchId: string,
     userId: string,
   ): Promise<void> {
-    const branch = await BranchService.getById(branchId)
+    const deferredThreadInvalidations = new Set<string>()
+    await db.transaction((tx) =>
+      this.ensureRevisionWorkingCopyInTx(
+        tx,
+        sourceItem,
+        branchId,
+        userId,
+        deferredThreadInvalidations,
+      ),
+    )
+    if (deferredThreadInvalidations.size) {
+      ThreadCacheService.invalidateForItemsSoon([
+        ...deferredThreadInvalidations,
+      ])
+    }
+  }
+
+  /**
+   * @internal Use a fresh invalidation set per transaction attempt. The caller
+   * flushes it after commit and discards it on failure.
+   */
+  static async ensureRevisionWorkingCopyInTx(
+    tx: TransactionClient,
+    sourceItem: typeof items.$inferSelect,
+    branchId: string,
+    userId: string,
+    deferredThreadInvalidations: Set<string>,
+  ): Promise<void> {
+    const branch = await BranchService.getByIdForUpdate(branchId, tx)
     if (!branch || branch.branchType === 'main') return
 
     // Refused even when there is nothing left to mint: the checkout routes
@@ -651,10 +672,11 @@ export class CheckoutService {
     const action = await ChangeOrderService.inferChangeAction(
       sourceItem.itemType,
       sourceItem.state,
+      tx,
     )
     if (action !== 'revise') return
 
-    const existingRow = await db
+    const [existingRow] = await tx
       .select({ changeType: branchItems.changeType })
       .from(branchItems)
       .where(
@@ -663,34 +685,30 @@ export class CheckoutService {
           eq(branchItems.itemMasterId, sourceItem.masterId),
         ),
       )
-      .limit(1)
-      .then((rows) => rows.at(0))
+      .for('update')
 
     // Already tracking branch-local content: nothing to mint.
     if (existingRow && existingRow.changeType !== null) return
 
     if (!existingRow) {
-      await assertBranchAcceptsNewItems(branch)
+      await assertBranchAcceptsNewItems(branch, tx)
     }
 
-    await db.transaction(async (tx) => {
-      await ChangeOrderService.createRevisionWorkingCopy(
-        sourceItem,
-        branchId,
-        userId,
-        tx,
-      )
-      // Record it on the owning change order, so what merges and what
-      // reviewers see stay the same set. Idempotent, and a no-op for
-      // branches no change order owns.
-      await ChangeOrderService.registerBranchChange(
-        branch.id,
-        sourceItem.masterId,
-        sourceItem.id,
-        userId,
-        tx,
-      )
-    })
+    await ChangeOrderService.createRevisionWorkingCopy(
+      sourceItem,
+      branchId,
+      userId,
+      tx,
+      deferredThreadInvalidations,
+    )
+    // Keep the working copy and the owning ECO's scope in the same transaction.
+    await ChangeOrderService.registerBranchChange(
+      branch.id,
+      sourceItem.masterId,
+      sourceItem.id,
+      userId,
+      tx,
+    )
   }
 
   /**
@@ -741,54 +759,80 @@ export class CheckoutService {
     itemMasterId: string,
     branchId: string,
     userId: string,
+    generation?: string,
   ): Promise<void> {
-    const branchItem = await db
-      .select()
-      .from(branchItems)
-      .where(
-        and(
-          eq(branchItems.branchId, branchId),
-          eq(branchItems.itemMasterId, itemMasterId),
-        ),
-      )
-      .limit(1)
+    await this.releaseCheckout(
+      itemMasterId,
+      branchId,
+      userId,
+      'cancel',
+      generation,
+    )
+  }
 
-    const bi = branchItem[0]
-    if (!bi) {
-      throw new NotFoundError('BranchItem', `${branchId}/${itemMasterId}`, {
-        operation: 'cancelCheckout',
-      })
-    }
-
-    if (bi.checkedOutBy !== userId) {
-      throw new ValidationError('You do not have this item checked out')
-    }
-
-    const branch = await BranchService.getById(branchId)
-    if (!branch) {
-      throw new NotFoundError('Branch', branchId, {
-        operation: 'cancelCheckout',
-      })
-    }
-
+  private static async releaseCheckout(
+    itemMasterId: string,
+    branchId: string,
+    userId: string,
+    operation: 'cancel' | 'checkin',
+    generation?: string,
+  ): Promise<void> {
     await db.transaction(async (tx) => {
-      // If no changes were made (changeType is null), remove the branchItem entirely
-      if (!bi.changeType) {
-        await tx.delete(branchItems).where(eq(branchItems.id, bi.id))
+      const receiptKey = operation + ':' + branchId
+      if (
+        await releasedCheckout(tx, itemMasterId, userId, receiptKey, generation)
+      )
+        return
+
+      const branch = await BranchService.getByIdForUpdate(branchId, tx)
+      if (!branch) throw new NotFoundError('Branch', branchId, { operation })
+      // A concurrent successful retry may have committed while we took the branch lock.
+      if (
+        await releasedCheckout(tx, itemMasterId, userId, receiptKey, generation)
+      )
+        return
+      const [row] = await tx
+        .select()
+        .from(branchItems)
+        .where(
+          and(
+            eq(branchItems.branchId, branchId),
+            eq(branchItems.itemMasterId, itemMasterId),
+          ),
+        )
+        .for('update')
+      if (!row || row.checkedOutBy !== userId) {
+        throw new ValidationError('You do not have this item checked out')
+      }
+      assertCheckoutGeneration(row.checkoutGeneration, generation)
+      const predicate = and(
+        eq(branchItems.id, row.id),
+        eq(branchItems.checkedOutBy, userId),
+        checkoutFence(branchItems.checkoutGeneration, generation),
+      )
+      if (operation === 'cancel' && !row.changeType) {
+        await tx.delete(branchItems).where(predicate)
       } else {
-        // Otherwise, just clear the checkout
         await tx
           .update(branchItems)
           .set({
             checkedOutBy: null,
             checkedOutAt: null,
+            checkoutGeneration: null,
           })
-          .where(eq(branchItems.id, bi.id))
+          .where(predicate)
       }
+      await recordCheckoutRelease(
+        tx,
+        itemMasterId,
+        userId,
+        receiptKey,
+        row.checkoutGeneration,
+      )
       await publishCheckoutEvent(
         tx,
-        ITEM_CHECKOUT_CANCELLED,
-        bi,
+        operation === 'cancel' ? ITEM_CHECKOUT_CANCELLED : ITEM_CHECKED_IN,
+        row,
         branchId,
         branch.designId,
         userId,
@@ -796,6 +840,39 @@ export class CheckoutService {
     })
   }
 
+  private static async assertSaveFence(
+    tx: TransactionClient,
+    row: typeof branchItems.$inferSelect,
+    userId: string,
+    generation?: string,
+  ) {
+    await this.assertBranchCheckoutOpen(tx, row.branchId)
+    const [current] = await tx
+      .select()
+      .from(branchItems)
+      .where(eq(branchItems.id, row.id))
+      .for('update')
+    if (
+      !current ||
+      current.branchId !== row.branchId ||
+      current.currentItemId !== row.currentItemId ||
+      current.checkedOutBy !== userId
+    ) {
+      throw new ValidationError('The item checkout changed before save')
+    }
+    assertCheckoutGeneration(current.checkoutGeneration, generation)
+  }
+
+  private static async assertBranchCheckoutOpen(
+    tx: TransactionClient,
+    branchId: string,
+  ) {
+    const branch = await BranchService.getByIdForUpdate(branchId, tx)
+    if (!branch || branch.isLocked || branch.isArchived) {
+      throw new ValidationError('The checkout branch is no longer editable')
+    }
+    return branch
+  }
   /**
    * The item rows for a set of ids, keyed by id, skipping nulls.
    *
@@ -1023,6 +1100,12 @@ export class CheckoutService {
     if (bi.changeType !== null) {
       return db.transaction(
         async (tx) => {
+          await this.assertSaveFence(
+            tx,
+            bi,
+            userId,
+            validated.checkoutGeneration,
+          )
           // The baseline for the history diff, read inside the transaction:
           // `item`/`extData` above were read before it opened and can be
           // stale, and the diff must compare two snapshots of the same row.
@@ -1170,11 +1253,15 @@ export class CheckoutService {
 
     const saved = await db.transaction(
       async (tx) => {
+        await this.assertSaveFence(tx, bi, userId, validated.checkoutGeneration)
         // 1. Create new item record with changes. Working copies are never
         // the released-current version (the source row keeps its isCurrent);
         // the merge flips isCurrent when the branch releases.
         const newItemData = {
           ...item,
+          lockedBy: null,
+          lockedAt: null,
+          lockGeneration: null,
           ...sanitizedChanges,
           id: undefined, // Let it generate a new ID
           revision: placeholderRevision,
@@ -1467,6 +1554,7 @@ export class CheckoutService {
         changeType: 'added',
         checkedOutBy: null,
         checkedOutAt: null,
+        checkoutGeneration: null,
       })
 
       // 5. Create commit (uses savepoint via outerTx)
@@ -1558,6 +1646,7 @@ export class CheckoutService {
     branchId: string,
     commitMessage: string,
     userId: string,
+    generation?: string,
   ): Promise<typeof commits.$inferSelect> {
     const branch = await BranchService.getById(branchId)
     if (!branch) {
@@ -1607,8 +1696,8 @@ export class CheckoutService {
 
     const ChangeOrderService = await getChangeOrderService()
 
-    // `VersionResolver.getWorkingVersion` is pool-bound and takes no tx, so
-    // it resolves here. It returns null once the branch already records this
+    // Resolve the preliminary working version before opening the transaction.
+    // It returns null once the branch already records this
     // master as deleted, which is what turns a second concurrent delete into
     // a clean NotFoundError rather than a unique-constraint 500. Skipped for
     // a master the branch added: that path retires the branch row outright
@@ -1619,6 +1708,7 @@ export class CheckoutService {
         : await VersionResolver.getWorkingVersion(itemMasterId, branchId)
 
     return db.transaction(async (tx) => {
+      await this.assertBranchCheckoutOpen(tx, branchId)
       // One transaction, one row lock, both paths. The read above is stale by
       // the time this runs — another caller can take the checkout, mint the
       // row, or delete it in between — so the branch is taken from a row read
@@ -1647,6 +1737,7 @@ export class CheckoutService {
       if (locked?.checkedOutBy && locked.checkedOutBy !== userId) {
         await this.refuseLockedByAnother(locked.checkedOutBy, itemMasterId, tx)
       }
+      assertCheckoutGeneration(locked?.checkoutGeneration ?? null, generation)
 
       // If item was added on this branch, we can actually remove the branchItem
       if (locked?.changeType === 'added') {
@@ -1754,6 +1845,7 @@ export class CheckoutService {
             changeType: 'deleted',
             checkedOutBy: null,
             checkedOutAt: null,
+            checkoutGeneration: null,
           })
           .where(eq(branchItems.id, locked.id))
 
@@ -1818,12 +1910,14 @@ export class CheckoutService {
           if (won.checkedOutBy && won.checkedOutBy !== userId) {
             await this.refuseLockedByAnother(won.checkedOutBy, itemMasterId, tx)
           }
+          assertCheckoutGeneration(won.checkoutGeneration, generation)
           await tx
             .update(branchItems)
             .set({
               changeType: 'deleted',
               checkedOutBy: null,
               checkedOutAt: null,
+              checkoutGeneration: null,
             })
             .where(eq(branchItems.id, won.id))
         }
@@ -1869,50 +1963,14 @@ export class CheckoutService {
     itemMasterId: string,
     branchId: string,
     userId: string,
+    generation?: string,
   ): Promise<void> {
-    const branchItem = await db
-      .select()
-      .from(branchItems)
-      .where(
-        and(
-          eq(branchItems.branchId, branchId),
-          eq(branchItems.itemMasterId, itemMasterId),
-        ),
-      )
-      .limit(1)
-
-    const bi = branchItem[0]
-    if (!bi) {
-      throw new NotFoundError('BranchItem', `${branchId}/${itemMasterId}`, {
-        operation: 'checkin',
-      })
-    }
-
-    if (bi.checkedOutBy !== userId) {
-      throw new ValidationError('You do not have this item checked out')
-    }
-
-    const branch = await BranchService.getById(branchId)
-    if (!branch) {
-      throw new NotFoundError('Branch', branchId, { operation: 'checkin' })
-    }
-
-    await db.transaction(async (tx) => {
-      await tx
-        .update(branchItems)
-        .set({
-          checkedOutBy: null,
-          checkedOutAt: null,
-        })
-        .where(eq(branchItems.id, bi.id))
-      await publishCheckoutEvent(
-        tx,
-        ITEM_CHECKED_IN,
-        bi,
-        branchId,
-        branch.designId,
-        userId,
-      )
-    })
+    await this.releaseCheckout(
+      itemMasterId,
+      branchId,
+      userId,
+      'checkin',
+      generation,
+    )
   }
 }

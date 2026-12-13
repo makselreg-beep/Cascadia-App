@@ -141,7 +141,7 @@ describe('CheckoutService with a Requirement', () => {
 
   it('records only field changes readable back on the stored item', async () => {
     const requirement = await createReleasedRequirement()
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { itemMasterId: requirement.masterId, branchId: changeOrderBranchId },
       user.id,
     )
@@ -149,6 +149,7 @@ describe('CheckoutService with a Requirement', () => {
     // First save mints the branch-local working copy.
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: changeOrderBranchId,
         itemId: requirement.id,
         changes: { name: 'First edit' },
@@ -170,6 +171,7 @@ describe('CheckoutService with a Requirement', () => {
     // otherwise.
     const second = await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: changeOrderBranchId,
         itemId: workingCopyId,
         changes: {

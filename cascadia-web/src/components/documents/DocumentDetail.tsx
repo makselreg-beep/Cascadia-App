@@ -135,8 +135,15 @@ interface DocumentDetailProps {
   document?: Document
   designs?: Array<Design>
   defaultDesignId?: string
-  onSave: (document: Document, branchId?: string) => Promise<void>
-  onDelete?: (intent: ItemDeleteIntent) => Promise<void>
+  onSave: (
+    document: Document,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
+  onDelete?: (
+    intent: ItemDeleteIntent,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
   activeTab?: DocumentDetailTab
@@ -306,7 +313,7 @@ export function DocumentDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -345,7 +352,7 @@ export function DocumentDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave(document, branchId)
+    await onSave(document, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
       if (editLock.heldByMe) {
@@ -382,7 +389,7 @@ export function DocumentDetail({
       cancelLabel: 'Cancel',
       variant: 'destructive',
       onConfirm: async () => {
-        await onDelete(branchActions.deleteIntent)
+        await onDelete(branchActions.deleteIntent, editLock.getGeneration())
         if (branchActions.deleteIntent.kind === 'change-order') {
           setContext({ type: 'main' })
         }

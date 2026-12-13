@@ -109,13 +109,19 @@ describe('FileService — native CAD naming', () => {
   }
 
   async function checkIn(file: FileRecord, name: string): Promise<FileRecord> {
-    await FileService.checkOutFile(file.id, user.id)
+    const checkout = await FileService.checkOutFile(file.id, user.id)
     const data = bytesFor(name)
-    const next = await FileService.checkInFile(file.id, user.id, data, {
-      originalFileName: name,
-      mimeType: MIME,
-      size: data.length,
-    })
+    const next = await FileService.checkInFile(
+      file.id,
+      user.id,
+      data,
+      {
+        originalFileName: name,
+        mimeType: MIME,
+        size: data.length,
+      },
+      { generation: checkout.checkoutGeneration! },
+    )
     if (!next) throw new Error('check-in with new bytes made no version')
     return next
   }

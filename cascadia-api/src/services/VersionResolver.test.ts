@@ -90,6 +90,148 @@ describe('VersionResolver', () => {
     await testDb.rollback()
   })
 
+  describe('historical Design membership', () => {
+    async function design(suffix: string) {
+      return DesignService.create(
+        {
+          programId,
+          name: suffix,
+          code: `${uniquePrefix}-${suffix}`,
+          designType: 'Engineering',
+        },
+        user.id,
+      )
+    }
+
+    async function part(designId: string, suffix: string) {
+      return takeFirst(
+        await testDb.db
+          .insert(items)
+          .values({
+            masterId: crypto.randomUUID(),
+            itemNumber: `${uniquePrefix}-${suffix}`,
+            revision: 'A',
+            itemType: 'Part',
+            name: suffix,
+            state: 'Draft',
+            isCurrent: true,
+            createdBy: user.id,
+            modifiedBy: user.id,
+            designId,
+          })
+          .returning(),
+      )
+    }
+
+    it('keeps source history and tags while only destination main lists the current Part', async () => {
+      const source = await design('SOURCE')
+      const target = await design('TARGET')
+      const sourceMain = (await DesignService.getDefaultBranch(source.id))!
+      const targetMain = (await DesignService.getDefaultBranch(target.id))!
+      const row = await part(source.id, 'TRANSFER')
+      const original = await CommitService.create(
+        {
+          branchId: sourceMain.id,
+          message: 'Original membership',
+          itemChanges: [{ itemId: row.id, changeType: 'added' }],
+        },
+        user.id,
+      )
+      const tag = takeFirst(
+        await testDb.db
+          .insert(tags)
+          .values({
+            designId: source.id,
+            commitId: original.id,
+            name: 'before-transfer',
+            createdBy: user.id,
+          })
+          .returning(),
+      )
+      const sourceExit = await CommitService.create(
+        {
+          branchId: sourceMain.id,
+          message: 'Remove from source Design',
+          itemChanges: [{ itemId: row.id, changeType: 'deleted' }],
+        },
+        user.id,
+      )
+      await testDb.db
+        .update(items)
+        .set({ designId: target.id })
+        .where(eq(items.id, row.id))
+      await CommitService.create(
+        {
+          branchId: targetMain.id,
+          message: 'Add to destination Design',
+          itemChanges: [{ itemId: row.id, changeType: 'added' }],
+        },
+        user.id,
+      )
+
+      const history = await CommitService.getItemCommits(
+        row.masterId,
+        source.id,
+      )
+      expect(history.map(({ commit }) => commit.id)).toEqual(
+        expect.arrayContaining([original.id, sourceExit.id]),
+      )
+      expect(history).toHaveLength(2)
+      expect(
+        await VersionResolver.getItemAtTag(row.masterId, tag.id),
+      ).toMatchObject({ id: row.id })
+      expect(
+        (await VersionResolver.getItemsAtTag(tag.id)).items.map(
+          (item) => item.id,
+        ),
+      ).toEqual([row.id])
+      expect(
+        (
+          await VersionResolver.getItemsAtCommit(original.id, {
+            sortField: 'itemNumber',
+          })
+        ).items.map((item) => item.id),
+      ).toEqual([row.id])
+      expect(
+        await VersionResolver.getReleasedVersion(row.masterId, source.id),
+      ).toBeNull()
+      expect((await VersionResolver.getReleasedItems(source.id)).items).toEqual(
+        [],
+      )
+      expect(
+        (await VersionResolver.getReleasedItems(target.id)).items.map(
+          (item) => item.id,
+        ),
+      ).toEqual([row.id])
+    })
+
+    it('blocks legacy fallback for an explicitly excluded master and keeps untracked legacy Parts', async () => {
+      const owner = await design('LEGACY')
+      const main = (await DesignService.getDefaultBranch(owner.id))!
+      const excluded = await part(owner.id, 'EXCLUDED')
+      const untracked = await part(owner.id, 'UNTRACKED')
+      await CommitService.create(
+        {
+          branchId: main.id,
+          message: 'Explicit removal without deleting the item row',
+          itemChanges: [{ itemId: excluded.id, changeType: 'deleted' }],
+        },
+        user.id,
+      )
+      expect(
+        await VersionResolver.getReleasedVersion(excluded.masterId, owner.id),
+      ).toBeNull()
+      expect(
+        await VersionResolver.getReleasedVersion(untracked.masterId, owner.id),
+      ).toMatchObject({ id: untracked.id })
+      expect(
+        (await VersionResolver.getReleasedItems(owner.id)).items.map(
+          (item) => item.id,
+        ),
+      ).toEqual([untracked.id])
+    })
+  })
+
   describe('parseContext', () => {
     it('returns commit context when commitId is provided', () => {
       const context = VersionResolver.parseContext({

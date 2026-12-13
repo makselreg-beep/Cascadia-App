@@ -60,11 +60,13 @@ import { and, eq } from 'drizzle-orm'
 import { FileService } from './FileService'
 import type { TestUser } from '@/__tests__/fixtures/users'
 import type { FileUploadMetadata } from '@/vault/storage'
+import { generateFileHash } from '@/vault/utils'
 import { ConcurrentTestDatabase } from '@/__tests__/helpers/concurrent-db'
 import { insertTestUserWithRole } from '@/__tests__/fixtures/users'
 import { insertTestDocument } from '@/__tests__/fixtures/items'
 import { vaultFileHistory, vaultFiles } from '@/db/schema'
 import { takeFirst } from '@/db/take-first'
+import { BranchService } from '@/services/BranchService'
 import { LocalFileStorage, StorageFactory } from '@/vault/storage'
 import {
   AppError,
@@ -192,7 +194,184 @@ describe('FileService — vault writes under real concurrency', () => {
       .where(eq(vaultFiles.id, fileId))
   }
 
+  it('conditions CAD deletion on the exact unlocked current branch version', async () => {
+    const { fileId, itemId, contenders } = await contendedFile('cad-tombstone')
+    const [owner] = contenders
+    if (!owner) throw new Error('Missing tombstone test owner')
+    const item = await concurrent.db.query.items.findFirst({
+      where: (row, { eq: equals }) => equals(row.id, itemId),
+    })
+    if (!item?.designId) throw new Error('Missing tombstone test design')
+    const branch = await BranchService.createWorkspaceBranch(
+      item.designId,
+      owner.id,
+      'CAD',
+    )
+    const otherBranch = await BranchService.createWorkspaceBranch(
+      item.designId,
+      owner.id,
+      'Other',
+    )
+    const expected = { fileId, itemId, branchId: branch.id, fileVersion: 1 }
+    const remove = (target: typeof expected = expected) =>
+      concurrent.db.transaction((tx) =>
+        FileService.deleteCadFile(tx, target, owner.id),
+      )
+
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ branchId: branch.id })
+      .where(eq(vaultFiles.id, fileId))
+    await expect(
+      remove({ ...expected, branchId: otherBranch.id }),
+    ).rejects.toThrow(ConflictError)
+    await expect(remove({ ...expected, itemId: owner.id })).rejects.toThrow(
+      ConflictError,
+    )
+    await expect(remove({ ...expected, fileVersion: 2 })).rejects.toThrow(
+      ConflictError,
+    )
+
+    await forceLock(fileId, owner.id, new Date())
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await FileService.checkInFile(fileId, owner.id)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ isLatestVersion: false })
+      .where(eq(vaultFiles.id, fileId))
+    await expect(remove()).rejects.toThrow(ConflictError)
+    await concurrent.db
+      .update(vaultFiles)
+      .set({ isLatestVersion: true })
+      .where(eq(vaultFiles.id, fileId))
+    expect((await rowFor(fileId)).deletedAt).toBeNull()
+    expect(await historyFor(fileId, 'delete')).toHaveLength(0)
+
+    const outcomes = await Promise.allSettled([remove(), remove()])
+    expect(
+      outcomes.filter((outcome) => outcome.status === 'fulfilled'),
+    ).toHaveLength(1)
+    expect((await rowFor(fileId)).deletedAt).not.toBeNull()
+    expect(await historyFor(fileId, 'delete')).toHaveLength(1)
+  })
+
   describe('checkOutFile — concurrent acquisition', () => {
+    it('refuses a delete that read the file before checkout was acquired', async () => {
+      const { fileId, contenders } = await contendedFile('delete-checkout')
+      const actor = contenders[0]!
+      const beforeCheckout = await FileService.getFileMetadata(fileId)
+      vi.spyOn(FileService, 'getFileMetadata').mockImplementationOnce(
+        async () => {
+          await FileService.checkOutFile(fileId, actor.id)
+          return beforeCheckout
+        },
+      )
+
+      await expect(FileService.deleteFile(fileId, actor.id)).rejects.toThrow(
+        ConflictError,
+      )
+      expect(await rowFor(fileId)).toMatchObject({
+        deletedAt: null,
+        checkedOutBy: actor.id,
+      })
+    })
+
+    it('refuses acquisition with an outdated branch scope', async () => {
+      const { fileId, contenders } = await contendedFile('checkout-scope')
+      const file = await rowFor(fileId)
+      await expect(
+        FileService.checkOutFile(
+          fileId,
+          contenders[0]!.id,
+          undefined,
+          undefined,
+          {
+            itemId: file.itemId,
+            branchId: crypto.randomUUID(),
+          },
+        ),
+      ).rejects.toThrow(ConflictError)
+      expect((await rowFor(fileId)).checkoutGeneration).toBeNull()
+    })
+
+    it('fences stale renew, release and force-unlock after a new checkout', async () => {
+      const { fileId, contenders } = await contendedFile('file-fencing')
+      const userId = contenders[0]!.id
+      const first = await FileService.checkOutFile(fileId, userId)
+      await FileService.checkInFile(fileId, userId, undefined, undefined, {
+        generation: first.checkoutGeneration!,
+      })
+      const second = await FileService.checkOutFile(fileId, userId)
+      expect(BigInt(second.checkoutGeneration!)).toBeGreaterThan(
+        BigInt(first.checkoutGeneration!),
+      )
+      await expect(
+        FileService.renewCheckout(fileId, userId, first.checkoutGeneration!),
+      ).rejects.toThrow(ConflictError)
+      await expect(
+        FileService.forceReleaseLock(fileId, userId, {
+          ownerId: userId,
+          generation: first.checkoutGeneration,
+        }),
+      ).rejects.toThrow(ConflictError)
+      await FileService.checkInFile(fileId, userId, undefined, undefined, {
+        generation: first.checkoutGeneration!,
+      })
+      expect(await rowFor(fileId)).toMatchObject({
+        checkedOutBy: userId,
+        checkoutGeneration: second.checkoutGeneration,
+      })
+    })
+
+    it('does not renew an expired generation and hands out a newer one', async () => {
+      const { fileId, contenders } = await contendedFile('file-expiry-fencing')
+      const userId = contenders[0]!.id
+      const first = await FileService.checkOutFile(fileId, userId)
+      await concurrent.db
+        .update(vaultFiles)
+        .set({ checkoutExpiresAt: LONG_EXPIRED })
+        .where(eq(vaultFiles.id, fileId))
+      const [renewed, acquired, swept] = await Promise.allSettled([
+        FileService.renewCheckout(fileId, userId, first.checkoutGeneration!),
+        FileService.checkOutFile(fileId, contenders[1]!.id),
+        FileService.cleanupExpiredCheckouts(),
+      ])
+      expect(renewed.status).toBe('rejected')
+      expect(acquired.status).toBe('fulfilled')
+      expect(swept.status).toBe('fulfilled')
+      expect((await rowFor(fileId)).checkoutGeneration).not.toBe(
+        first.checkoutGeneration,
+      )
+    })
+
+    it('preserves the new owner when force-unlock races with takeover', async () => {
+      const { fileId, contenders } = await contendedFile('force-takeover')
+      const ownerId = contenders[0]!.id
+      const nextOwnerId = contenders[1]!.id
+      const acquired = await FileService.checkOutFile(fileId, ownerId)
+      await concurrent.db
+        .update(vaultFiles)
+        .set({ checkoutExpiresAt: LONG_EXPIRED })
+        .where(eq(vaultFiles.id, fileId))
+
+      const [takeover, unlock] = await Promise.allSettled([
+        FileService.checkOutFile(fileId, nextOwnerId),
+        FileService.forceReleaseLock(fileId, ownerId, {
+          ownerId,
+          generation: acquired.checkoutGeneration,
+        }),
+      ])
+
+      expect(takeover.status).toBe('fulfilled')
+      if (unlock.status === 'rejected') {
+        expect(unlock.reason).toBeInstanceOf(ConflictError)
+      }
+      const row = await rowFor(fileId)
+      expect(row.checkedOutBy).toBe(nextOwnerId)
+      expect(row.checkoutGeneration).not.toBe(acquired.checkoutGeneration)
+    })
+
     it('gives the lock to exactly one of eight simultaneous callers', async () => {
       const { fileId, contenders } = await contendedFile('file-checkout-race')
 
@@ -279,14 +458,16 @@ describe('FileService — vault writes under real concurrency', () => {
       const { fileId, contenders } = await contendedFile('file-sequential')
       const [first, second] = contenders
 
-      await FileService.checkOutFile(fileId, first!.id)
+      const checkout = await FileService.checkOutFile(fileId, first!.id)
       expect((await rowFor(fileId)).checkedOutBy).toBe(first!.id)
 
       await expect(
         FileService.checkOutFile(fileId, second!.id),
       ).rejects.toBeInstanceOf(ResourceLockedError)
 
-      await FileService.checkInFile(fileId, first!.id)
+      await FileService.checkInFile(fileId, first!.id, undefined, undefined, {
+        generation: checkout.checkoutGeneration!,
+      })
       expect((await rowFor(fileId)).isCheckedOut).toBe(false)
 
       await FileService.checkOutFile(fileId, second!.id)
@@ -373,6 +554,39 @@ describe('FileService — vault writes under real concurrency', () => {
       await expectIntactChain(itemId, 2)
     })
 
+    it('does not create a new File Version when the checked-in bytes are identical', async () => {
+      const { fileId, itemId, contenders } = await contendedFile(
+        'chain-checkin-identical',
+      )
+      const [holder] = contenders
+      const originalBytes = Buffer.from('unchanged-original')
+
+      await concurrent.db
+        .update(vaultFiles)
+        .set({ fileHash: generateFileHash(originalBytes) })
+        .where(eq(vaultFiles.id, fileId))
+
+      const acquired = await FileService.checkOutFile(fileId, holder!.id)
+
+      const result = await FileService.checkInFile(
+        fileId,
+        holder!.id,
+        originalBytes,
+        CHECKIN_METADATA,
+        { generation: acquired.checkoutGeneration! },
+      )
+
+      expect(result).toBeNull()
+      const chain = await expectIntactChain(itemId, 1)
+      expect(chain[0]?.fileVersion).toBe(1)
+      expect(chain[0]?.isCheckedOut).toBe(false)
+      expect(chain[0]?.checkedOutBy).toBeNull()
+
+      const logged = await historyFor(fileId, 'checkin')
+      expect(logged).toHaveLength(1)
+      expect(logged[0]?.details).toMatchObject({ newVersion: null })
+    })
+
     it('lets exactly one of two simultaneous check-ins take the chain head', async () => {
       // A double-submitted check-in: one holder, one lock, two uploads in
       // flight. Both used to demote and both used to insert a version 2.
@@ -380,7 +594,7 @@ describe('FileService — vault writes under real concurrency', () => {
         await contendedFile('chain-checkin-race')
       const [holder] = contenders
 
-      await FileService.checkOutFile(fileId, holder!.id)
+      const acquired = await FileService.checkOutFile(fileId, holder!.id)
 
       const outcomes = await Promise.allSettled([
         FileService.checkInFile(
@@ -388,12 +602,14 @@ describe('FileService — vault writes under real concurrency', () => {
           holder!.id,
           Buffer.from('revised-a'),
           CHECKIN_METADATA,
+          { generation: acquired.checkoutGeneration! },
         ),
         FileService.checkInFile(
           fileId,
           holder!.id,
           Buffer.from('revised-b'),
           CHECKIN_METADATA,
+          { generation: acquired.checkoutGeneration! },
         ),
       ])
 
@@ -417,7 +633,7 @@ describe('FileService — vault writes under real concurrency', () => {
         await contendedFile('chain-mixed-race')
       const [holder] = contenders
 
-      await FileService.checkOutFile(fileId, holder!.id)
+      const acquired = await FileService.checkOutFile(fileId, holder!.id)
 
       const [checkin, rewrite] = await Promise.allSettled([
         FileService.checkInFile(
@@ -425,6 +641,7 @@ describe('FileService — vault writes under real concurrency', () => {
           holder!.id,
           Buffer.from('revised'),
           CHECKIN_METADATA,
+          { generation: acquired.checkoutGeneration! },
         ),
         FileService.replaceContent({
           fileId,
@@ -452,12 +669,13 @@ describe('FileService — vault writes under real concurrency', () => {
         await contendedFile('chain-lock-residue')
       const [holder] = contenders
 
-      await FileService.checkOutFile(fileId, holder!.id)
+      const acquired = await FileService.checkOutFile(fileId, holder!.id)
       await FileService.checkInFile(
         fileId,
         holder!.id,
         Buffer.from('revised'),
         CHECKIN_METADATA,
+        { generation: acquired.checkoutGeneration! },
       )
 
       const superseded = await rowFor(fileId)

@@ -2,29 +2,33 @@
 // Copyright (c) 2026 Cascadia PLM LLC
 
 import { randomUUID } from 'node:crypto'
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import type { WorkInstruction } from '@/items/types/work-instruction'
 import type { StepContent } from '@/db/schema/manufacturing'
+import type { TransactionClient } from '@/db'
 import {
   resolvedAssemblyModelsResponseSchema,
   stepContentSchema,
 } from '@/items/types/work-instruction'
 import { tagged } from '@/server/adapter'
 import { ItemService } from '@/items/services/ItemService'
+import { BranchService } from '@/services/BranchService'
+import { assertCheckoutGeneration } from '@/services/checkout-locks'
 import { WorkOrderInstructionService } from '@/services/WorkOrderInstructionService'
 import { WorkInstructionChangeAlertService } from '@/services/WorkInstructionChangeAlertService'
 import { ParametricResolutionService } from '@/services/ParametricResolutionService'
 import { AssemblyModelResolutionService } from '@/services/AssemblyModelResolutionService'
-import { NotFoundError, ValidationError } from '@/errors'
+import { ConflictError, NotFoundError, ValidationError } from '@/errors'
 import { apiHandler } from '@/api/handler'
 import { itemReadEchoFields } from '@/api/item-read-echo'
 import { workInstructionUpdateSchema } from '@/manufacturing/api-schemas'
 import { requireItemAccess } from '@/auth/access'
 import { db } from '@/db'
 import { takeFirst } from '@/db/take-first'
-import { items } from '@/db/schema'
+import { branchItems, items } from '@/db/schema'
 import {
   workInstructionOperations,
   workInstructionPartAttachments,
@@ -89,9 +93,8 @@ const partAttachmentPatchSchema = z.object({
 })
 
 /** DELETE takes its target from the query string or the body; both optional. */
-const partDetachSchema = z.object({
-  partId: z.string().uuid().optional(),
-})
+const partDetachInput = z.object({ partId: z.string().uuid().optional() })
+const partDetachSchema = partDetachInput.optional()
 
 const stepCreateSchema = z.object({
   title: z.string().max(500).nullish(),
@@ -117,19 +120,81 @@ const app = new Hono()
 /**
  * WI content (operations, steps, part attachments) lives in sub-tables keyed
  * by the item version id, so these raw writes would otherwise bypass the item
- * edit-lock policy entirely. Every content mutation below goes through this
- * guard: the caller must hold the checkout on branch working copies, and
- * protected main blocks direct edits (revise via an ECO instead).
+ * edit-lock policy entirely. Check editability and keep the checkout and
+ * instruction rows locked until the content write completes.
  */
-async function requireEditableWorkInstruction(
+async function writeWorkInstructionOperations<T>(
   itemId: string,
   userId: string,
-): Promise<void> {
+  request: Request,
+  write: (
+    tx: TransactionClient,
+    scope: { designId: string | null; branchDesignId?: string },
+  ) => Promise<T>,
+): Promise<T> {
+  const generation = checkoutGenerationSchema
+    .optional()
+    .parse(request.headers.get('checkout-generation') ?? undefined)
   const item = await ItemService.findById(itemId)
   if (!item || item.itemType !== 'WorkInstruction') {
     throw new NotFoundError('Work Instruction', itemId)
   }
-  await ItemService.requireContentEditable(item, userId)
+  const trackedBranch = await ItemService.requireContentEditable(item, userId)
+  const branchId =
+    trackedBranch?.branchId ??
+    (item.designId
+      ? (await BranchService.getMainBranch(item.designId))?.id
+      : undefined)
+
+  return db.transaction(async (tx) => {
+    let branchDesignId: string | undefined
+    if (branchId) {
+      // Same lock order as checkout: the branch lock also fences a first
+      // checkout when this item has no tracking row yet.
+      const branch = await BranchService.getByIdForUpdate(branchId, tx)
+      if (!branch || branch.isLocked || branch.isArchived) {
+        throw new ConflictError('The checkout branch is no longer editable')
+      }
+      branchDesignId = branch.designId
+      const [checkout] = await tx
+        .select({
+          currentItemId: branchItems.currentItemId,
+          checkedOutBy: branchItems.checkedOutBy,
+          checkoutGeneration: branchItems.checkoutGeneration,
+        })
+        .from(branchItems)
+        .where(
+          and(
+            eq(branchItems.branchId, branchId),
+            eq(branchItems.itemMasterId, item.masterId),
+          ),
+        )
+        .for('update')
+      if (
+        (trackedBranch || checkout?.checkedOutBy || generation) &&
+        (!generation ||
+          checkout?.currentItemId !== itemId ||
+          checkout.checkedOutBy !== userId)
+      ) {
+        throw new ConflictError(
+          'The work instruction checkout changed before the write',
+        )
+      }
+      assertCheckoutGeneration(checkout?.checkoutGeneration ?? null, generation)
+    } else {
+      assertCheckoutGeneration(null, generation)
+    }
+
+    // Serialize operation mutations on instructions that can be edited
+    // without a checkout too.
+    const [instruction] = await tx
+      .select({ itemId: workInstructions.itemId })
+      .from(workInstructions)
+      .where(eq(workInstructions.itemId, itemId))
+      .for('update')
+    if (!instruction) throw new NotFoundError('Work Instruction', itemId)
+    return write(tx, { designId: item.designId ?? null, branchDesignId })
+  })
 }
 
 // GET /api/work-instructions/:id
@@ -174,7 +239,7 @@ app.put(
         body: workInstructionUpdateSchema,
         ignoreKeys: () => itemReadEchoFields('WorkInstruction'),
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         // The schema permits `null` where the column is nullable, which the
         // WorkInstruction interface spells as an absent optional; both the
         // service and the type handler read null as "clear the column".
@@ -182,6 +247,11 @@ app.put(
           params.id,
           body as Partial<WorkInstruction>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
 
         return { workInstruction }
@@ -365,50 +435,44 @@ app.post(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: operationCreateSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            // Get max orderIndex
+            const existing = await tx
+              .select({ orderIndex: workInstructionOperations.orderIndex })
+              .from(workInstructionOperations)
+              .where(eq(workInstructionOperations.workInstructionId, params.id))
+              .orderBy(asc(workInstructionOperations.orderIndex))
 
-        const [wi] = await db
-          .select()
-          .from(workInstructions)
-          .where(eq(workInstructions.itemId, params.id))
-          .limit(1)
+            const maxIndex =
+              existing.length > 0
+                ? Math.max(...existing.map((o) => o.orderIndex))
+                : -1
 
-        if (!wi) {
-          throw new NotFoundError('Work Instruction', params.id)
-        }
+            const operation = takeFirst(
+              await tx
+                .insert(workInstructionOperations)
+                .values({
+                  id: randomUUID(),
+                  workInstructionId: params.id,
+                  orderIndex: maxIndex + 1,
+                  title: data.title.trim(),
+                  description: data.description || null,
+                  estimatedTime: data.estimatedTime || null,
+                })
+                .returning(),
+            )
 
-        // Get max orderIndex
-        const existing = await db
-          .select({ orderIndex: workInstructionOperations.orderIndex })
-          .from(workInstructionOperations)
-          .where(eq(workInstructionOperations.workInstructionId, params.id))
-          .orderBy(asc(workInstructionOperations.orderIndex))
-
-        const maxIndex =
-          existing.length > 0
-            ? Math.max(...existing.map((o) => o.orderIndex))
-            : -1
-
-        const operation = takeFirst(
-          await db
-            .insert(workInstructionOperations)
-            .values({
-              id: randomUUID(),
-              workInstructionId: params.id,
-              orderIndex: maxIndex + 1,
-              title: data.title.trim(),
-              description: data.description || null,
-              estimatedTime: data.estimatedTime || null,
+            return new Response(JSON.stringify({ data: { operation } }), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
             })
-            .returning(),
-        )
-
-        return new Response(JSON.stringify({ data: { operation } }), {
-          status: 201,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      },
+          },
+        ),
     ),
   ),
 )
@@ -423,58 +487,52 @@ app.put(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: operationsReorderSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
-
-        const [wi] = await db
-          .select()
-          .from(workInstructions)
-          .where(eq(workInstructions.itemId, params.id))
-          .limit(1)
-
-        if (!wi) {
-          throw new NotFoundError('Work Instruction', params.id)
-        }
-
-        // One statement, and one access boundary. The workInstructionId
-        // predicate is load-bearing: without it an id from any other work
-        // instruction named in the body would be renumbered here, escaping the
-        // access check this handler just made on params.id. Out-of-scope ids
-        // are silently ignored, matching the steps reorder below.
-        if (data.operations.length > 0) {
-          const cases = sql.join(
-            data.operations.map(
-              (op) =>
-                sql`when ${workInstructionOperations.id} = ${op.id}::uuid then ${op.orderIndex}::integer`,
-            ),
-            sql` `,
-          )
-
-          await db
-            .update(workInstructionOperations)
-            .set({
-              orderIndex: sql`case ${cases} else ${workInstructionOperations.orderIndex} end`,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(workInstructionOperations.workInstructionId, params.id),
-                inArray(
-                  workInstructionOperations.id,
-                  data.operations.map((op) => op.id),
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            // One statement, and one access boundary. The workInstructionId
+            // predicate is load-bearing: without it an id from any other work
+            // instruction named in the body would be renumbered here, escaping the
+            // access check this handler just made on params.id. Out-of-scope ids
+            // are silently ignored, matching the steps reorder below.
+            if (data.operations.length > 0) {
+              const cases = sql.join(
+                data.operations.map(
+                  (op) =>
+                    sql`when ${workInstructionOperations.id} = ${op.id}::uuid then ${op.orderIndex}::integer`,
                 ),
-              ),
-            )
-        }
+                sql` `,
+              )
 
-        const operations = await db
-          .select()
-          .from(workInstructionOperations)
-          .where(eq(workInstructionOperations.workInstructionId, params.id))
-          .orderBy(asc(workInstructionOperations.orderIndex))
+              await tx
+                .update(workInstructionOperations)
+                .set({
+                  orderIndex: sql`case ${cases} else ${workInstructionOperations.orderIndex} end`,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(workInstructionOperations.workInstructionId, params.id),
+                    inArray(
+                      workInstructionOperations.id,
+                      data.operations.map((op) => op.id),
+                    ),
+                  ),
+                )
+            }
 
-        return { operations }
-      },
+            const operations = await tx
+              .select()
+              .from(workInstructionOperations)
+              .where(eq(workInstructionOperations.workInstructionId, params.id))
+              .orderBy(asc(workInstructionOperations.orderIndex))
+
+            return { operations }
+          },
+        ),
     ),
   ),
 )
@@ -492,46 +550,42 @@ app.put(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: operationUpdateSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            const updateData: Record<string, unknown> = {
+              updatedAt: new Date(),
+            }
 
-        const [existing] = await db
-          .select()
-          .from(workInstructionOperations)
-          .where(
-            and(
-              eq(workInstructionOperations.id, params.operationId),
-              eq(workInstructionOperations.workInstructionId, params.id),
-            ),
-          )
-          .limit(1)
+            if (data.title !== undefined) {
+              updateData.title = data.title
+            }
+            if (data.description !== undefined) {
+              updateData.description = data.description || null
+            }
+            if (data.estimatedTime !== undefined) {
+              updateData.estimatedTime = data.estimatedTime || null
+            }
 
-        if (!existing) {
-          throw new NotFoundError('Operation', params.operationId)
-        }
+            const [updated] = await tx
+              .update(workInstructionOperations)
+              .set(updateData)
+              .where(
+                and(
+                  eq(workInstructionOperations.id, params.operationId),
+                  eq(workInstructionOperations.workInstructionId, params.id),
+                ),
+              )
+              .returning()
 
-        const updateData: Record<string, unknown> = {
-          updatedAt: new Date(),
-        }
-
-        if (data.title !== undefined) {
-          updateData.title = data.title
-        }
-        if (data.description !== undefined) {
-          updateData.description = data.description || null
-        }
-        if (data.estimatedTime !== undefined) {
-          updateData.estimatedTime = data.estimatedTime || null
-        }
-
-        const [updated] = await db
-          .update(workInstructionOperations)
-          .set(updateData)
-          .where(eq(workInstructionOperations.id, params.operationId))
-          .returning()
-
-        return { operation: updated }
-      },
+            if (!updated)
+              throw new NotFoundError('Operation', params.operationId)
+            return { operation: updated }
+          },
+        ),
     ),
   ),
 )
@@ -542,44 +596,43 @@ app.delete(
   adapt(
     apiHandler<{ id: string; operationId: string }>(
       { permission: ['work_instructions', 'update'] },
-      async ({ params, user }) => {
+      async ({ params, request, user }) => {
         await requireItemAccess(user.id, params.id)
-        await requireEditableWorkInstruction(params.id, user.id)
+        return writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            // The foreign key clears operationId on steps in this transaction.
+            const [deleted] = await tx
+              .delete(workInstructionOperations)
+              .where(
+                and(
+                  eq(workInstructionOperations.id, params.operationId),
+                  eq(workInstructionOperations.workInstructionId, params.id),
+                ),
+              )
+              .returning({ orderIndex: workInstructionOperations.orderIndex })
+            if (!deleted) {
+              throw new NotFoundError('Operation', params.operationId)
+            }
 
-        const [existing] = await db
-          .select()
-          .from(workInstructionOperations)
-          .where(
-            and(
-              eq(workInstructionOperations.id, params.operationId),
-              eq(workInstructionOperations.workInstructionId, params.id),
-            ),
-          )
-          .limit(1)
+            // Reorder remaining operations to fill gap
+            await tx
+              .update(workInstructionOperations)
+              .set({
+                orderIndex: sql`${workInstructionOperations.orderIndex} - 1`,
+              })
+              .where(
+                and(
+                  eq(workInstructionOperations.workInstructionId, params.id),
+                  gt(workInstructionOperations.orderIndex, deleted.orderIndex),
+                ),
+              )
 
-        if (!existing) {
-          throw new NotFoundError('Operation', params.operationId)
-        }
-
-        // Steps with this operationId will have it set to null (ON DELETE SET NULL)
-        await db
-          .delete(workInstructionOperations)
-          .where(eq(workInstructionOperations.id, params.operationId))
-
-        // Reorder remaining operations to fill gap
-        await db
-          .update(workInstructionOperations)
-          .set({
-            orderIndex: sql`${workInstructionOperations.orderIndex} - 1`,
-          })
-          .where(
-            and(
-              eq(workInstructionOperations.workInstructionId, params.id),
-              gt(workInstructionOperations.orderIndex, existing.orderIndex),
-            ),
-          )
-
-        return { success: true }
+            return { success: true }
+          },
+        )
       },
     ),
   ),
@@ -634,6 +687,56 @@ app.get(
   ),
 )
 
+async function writeWorkInstructionAttachment<T>(
+  itemId: string,
+  partId: string,
+  userId: string,
+  request: Request,
+  write: (tx: TransactionClient, partDesignId: string | null) => Promise<T>,
+): Promise<T> {
+  const [authorizedInstruction, authorizedPart] = await Promise.all([
+    requireItemAccess(userId, itemId),
+    requireItemAccess(userId, partId),
+  ])
+  if (authorizedPart.itemType !== 'Part') {
+    throw new ValidationError('Can only attach items of type Part')
+  }
+  return writeWorkInstructionOperations(
+    itemId,
+    userId,
+    request,
+    async (tx, scope) => {
+      const [instruction] = await tx
+        .select({ designId: items.designId })
+        .from(items)
+        .where(and(eq(items.id, itemId), eq(items.itemType, 'WorkInstruction')))
+        .for('update')
+      if (
+        !instruction ||
+        instruction.designId !== authorizedInstruction.designId ||
+        instruction.designId !== scope.designId ||
+        (scope.branchDesignId && scope.branchDesignId !== instruction.designId)
+      ) {
+        throw new ConflictError(
+          'The work instruction design changed. Reopen checkout to edit its attachments.',
+        )
+      }
+      const [part] = await tx
+        .select({ designId: items.designId })
+        .from(items)
+        .where(and(eq(items.id, partId), eq(items.itemType, 'Part')))
+        .for('share')
+      if (!part) throw new NotFoundError('Part', partId)
+      if (part.designId !== authorizedPart.designId) {
+        throw new ConflictError(
+          'The part moved to a different design. Retry the attachment edit.',
+        )
+      }
+      return write(tx, part.designId)
+    },
+  )
+}
+
 // POST /api/work-instructions/:id/parts
 app.post(
   '/:id/parts',
@@ -644,71 +747,40 @@ app.post(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: partAttachSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionAttachment(
+          params.id,
+          data.partId,
+          user.id,
+          request,
+          async (tx) => {
+            const [attachment] = await tx
+              .insert(workInstructionPartAttachments)
+              .values({
+                id: randomUUID(),
+                workInstructionId: params.id,
+                partId: data.partId,
+                inheritToMBOM: data.inheritToMBOM ?? false,
+                createdBy: user.id,
+              })
+              .onConflictDoNothing({
+                target: [
+                  workInstructionPartAttachments.workInstructionId,
+                  workInstructionPartAttachments.partId,
+                ],
+              })
+              .returning()
+            if (!attachment)
+              throw new ValidationError('Part is already attached')
 
-        // Verify work instruction exists
-        const [wi] = await db
-          .select()
-          .from(workInstructions)
-          .where(eq(workInstructions.itemId, params.id))
-          .limit(1)
-
-        if (!wi) {
-          throw new NotFoundError('Work Instruction', params.id)
-        }
-
-        // Verify part exists and is of type Part
-        const [part] = await db
-          .select()
-          .from(items)
-          .where(eq(items.id, data.partId))
-          .limit(1)
-
-        if (!part) {
-          throw new NotFoundError('Part', data.partId)
-        }
-
-        if (part.itemType !== 'Part') {
-          throw new ValidationError('Can only attach items of type Part')
-        }
-
-        // Check if attachment already exists
-        const [existingAttachment] = await db
-          .select()
-          .from(workInstructionPartAttachments)
-          .where(
-            and(
-              eq(workInstructionPartAttachments.workInstructionId, params.id),
-              eq(workInstructionPartAttachments.partId, data.partId),
-            ),
-          )
-          .limit(1)
-
-        if (existingAttachment) {
-          throw new ValidationError('Part is already attached')
-        }
-
-        const attachment = takeFirst(
-          await db
-            .insert(workInstructionPartAttachments)
-            .values({
-              id: randomUUID(),
-              workInstructionId: params.id,
-              partId: data.partId,
-              inheritToMBOM: data.inheritToMBOM ?? false,
-              createdBy: user.id,
+            return new Response(JSON.stringify({ data: { attachment } }), {
+              status: 201,
+              headers: {
+                'Content-Type': 'application/json',
+              },
             })
-            .returning(),
-        )
-
-        return new Response(JSON.stringify({ data: { attachment } }), {
-          status: 201,
-          headers: {
-            'Content-Type': 'application/json',
           },
-        })
-      },
+        ),
     ),
   ),
 )
@@ -723,89 +795,95 @@ app.patch(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: partAttachmentPatchSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
-
-        const [existing] = await db
-          .select()
-          .from(workInstructionPartAttachments)
-          .where(
-            and(
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionAttachment(
+          params.id,
+          data.partId,
+          user.id,
+          request,
+          async (tx, partDesignId) => {
+            const attachmentScope = and(
               eq(workInstructionPartAttachments.workInstructionId, params.id),
               eq(workInstructionPartAttachments.partId, data.partId),
-            ),
-          )
-          .limit(1)
-
-        if (!existing) {
-          throw new NotFoundError('Part attachment', data.partId)
-        }
-
-        const updateData: Record<string, unknown> = {}
-        if (data.inheritToMBOM !== undefined) {
-          updateData.inheritToMBOM = data.inheritToMBOM
-        }
-
-        // Promoting an attachment to output part moves the work instruction
-        // into that part's design — the designId is derived from the output
-        // part, so the two move together or they disagree. Demoting without
-        // naming a replacement is refused: it would leave the WI with a design
-        // and no output part to justify it.
-        const promoting = data.isOutput === true && !existing.isOutput
-        if (data.isOutput === false && existing.isOutput) {
-          throw new ValidationError(
-            'Cannot unset the output part. Set another attachment as the output part instead.',
-          )
-        }
-
-        if (!promoting) {
-          if (Object.keys(updateData).length === 0) {
-            return { attachment: existing }
-          }
-          const [updated] = await db
-            .update(workInstructionPartAttachments)
-            .set(updateData)
-            .where(eq(workInstructionPartAttachments.id, existing.id))
-            .returning()
-          return { attachment: updated }
-        }
-
-        const newOutputPart = await ItemService.findById(data.partId)
-        if (!newOutputPart?.designId) {
-          throw new ValidationError(
-            'The new output part is not in a design and cannot anchor a work instruction',
-          )
-        }
-
-        const updated = await db.transaction(async (tx) => {
-          // Clear the incumbent first — the partial unique index allows only
-          // one output attachment per work instruction at a time.
-          await tx
-            .update(workInstructionPartAttachments)
-            .set({ isOutput: false })
-            .where(
-              and(
-                eq(workInstructionPartAttachments.workInstructionId, params.id),
-                eq(workInstructionPartAttachments.isOutput, true),
-              ),
             )
+            const [existing] = await tx
+              .select()
+              .from(workInstructionPartAttachments)
+              .where(attachmentScope)
+              .limit(1)
 
-          const [row] = await tx
-            .update(workInstructionPartAttachments)
-            .set({ ...updateData, isOutput: true })
-            .where(eq(workInstructionPartAttachments.id, existing.id))
-            .returning()
+            if (!existing) {
+              throw new NotFoundError('Part attachment', data.partId)
+            }
 
-          await tx
-            .update(items)
-            .set({ designId: newOutputPart.designId, modifiedBy: user.id })
-            .where(eq(items.id, params.id))
+            const updateData: Record<string, unknown> = {}
+            if (data.inheritToMBOM !== undefined) {
+              updateData.inheritToMBOM = data.inheritToMBOM
+            }
 
-          return row
-        })
+            // Promoting an attachment to output part moves the work instruction
+            // into that part's design — the designId is derived from the output
+            // part, so the two move together or they disagree. Demoting without
+            // naming a replacement is refused: it would leave the WI with a design
+            // and no output part to justify it.
+            const promoting = data.isOutput === true && !existing.isOutput
+            if (data.isOutput === false && existing.isOutput) {
+              throw new ValidationError(
+                'Cannot unset the output part. Set another attachment as the output part instead.',
+              )
+            }
 
-        return { attachment: updated }
-      },
+            if (!promoting) {
+              if (Object.keys(updateData).length === 0) {
+                return { attachment: existing }
+              }
+              const [updated] = await tx
+                .update(workInstructionPartAttachments)
+                .set(updateData)
+                .where(attachmentScope)
+                .returning()
+              if (!updated)
+                throw new NotFoundError('Part attachment', data.partId)
+              return { attachment: updated }
+            }
+
+            if (!partDesignId) {
+              throw new ValidationError(
+                'The new output part is not in a design and cannot anchor a work instruction',
+              )
+            }
+
+            // Clear the incumbent first — the partial unique index allows only
+            // one output attachment per work instruction at a time.
+            await tx
+              .update(workInstructionPartAttachments)
+              .set({ isOutput: false })
+              .where(
+                and(
+                  eq(
+                    workInstructionPartAttachments.workInstructionId,
+                    params.id,
+                  ),
+                  eq(workInstructionPartAttachments.isOutput, true),
+                ),
+              )
+
+            const [updated] = await tx
+              .update(workInstructionPartAttachments)
+              .set({ ...updateData, isOutput: true })
+              .where(attachmentScope)
+              .returning()
+            if (!updated)
+              throw new NotFoundError('Part attachment', data.partId)
+
+            await tx
+              .update(items)
+              .set({ designId: partDesignId, modifiedBy: user.id })
+              .where(eq(items.id, params.id))
+
+            return { attachment: updated }
+          },
+        ),
     ),
   ),
 )
@@ -814,61 +892,78 @@ app.patch(
 app.delete(
   '/:id/parts',
   adapt(
-    apiHandler<{ id: string }, z.infer<typeof partDetachSchema>>(
+    apiHandler<
+      { id: string },
+      z.infer<typeof partDetachSchema>,
+      z.infer<typeof partDetachInput>
+    >(
       {
         permission: ['work_instructions', 'update'],
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: partDetachSchema,
+        query: partDetachInput,
+        openapi: {
+          request: { body: { schema: partDetachSchema, required: false } },
+        },
       },
-      // The part comes from the query string or the body: the editor sends one
-      // and the API docs show the other, and both have always worked.
-      async ({ params, request, body, user }) => {
-        const partId =
-          new URL(request.url).searchParams.get('partId') ?? body.partId
+      async ({ params, request, body, query, user }) => {
+        const partId = query.partId ?? body?.partId
 
         if (!partId) {
           throw new ValidationError('partId is required')
         }
 
-        await requireEditableWorkInstruction(params.id, user.id)
+        return writeWorkInstructionAttachment(
+          params.id,
+          partId,
+          user.id,
+          request,
+          async (tx) => {
+            // Delete the attachment. The output part is exempt: it is what the
+            // work instruction's designId was derived from, so detaching it would
+            // strand the WI in a design it no longer has any claim to. Point the
+            // output at a different part instead (PATCH isOutput), which moves the
+            // design with it.
+            const result = await tx
+              .delete(workInstructionPartAttachments)
+              .where(
+                and(
+                  eq(
+                    workInstructionPartAttachments.workInstructionId,
+                    params.id,
+                  ),
+                  eq(workInstructionPartAttachments.partId, partId),
+                  eq(workInstructionPartAttachments.isOutput, false),
+                ),
+              )
+              .returning()
 
-        // Delete the attachment. The output part is exempt: it is what the
-        // work instruction's designId was derived from, so detaching it would
-        // strand the WI in a design it no longer has any claim to. Point the
-        // output at a different part instead (PATCH isOutput), which moves the
-        // design with it.
-        const result = await db
-          .delete(workInstructionPartAttachments)
-          .where(
-            and(
-              eq(workInstructionPartAttachments.workInstructionId, params.id),
-              eq(workInstructionPartAttachments.partId, partId),
-              eq(workInstructionPartAttachments.isOutput, false),
-            ),
-          )
-          .returning()
+            if (result.length === 0) {
+              const [stillThere] = await tx
+                .select({ isOutput: workInstructionPartAttachments.isOutput })
+                .from(workInstructionPartAttachments)
+                .where(
+                  and(
+                    eq(
+                      workInstructionPartAttachments.workInstructionId,
+                      params.id,
+                    ),
+                    eq(workInstructionPartAttachments.partId, partId),
+                  ),
+                )
+                .limit(1)
 
-        if (result.length === 0) {
-          const [stillThere] = await db
-            .select({ isOutput: workInstructionPartAttachments.isOutput })
-            .from(workInstructionPartAttachments)
-            .where(
-              and(
-                eq(workInstructionPartAttachments.workInstructionId, params.id),
-                eq(workInstructionPartAttachments.partId, partId),
-              ),
-            )
-            .limit(1)
+              if (stillThere?.isOutput) {
+                throw new ValidationError(
+                  'Cannot detach the output part. Set a different attachment as the output part first.',
+                )
+              }
+              throw new NotFoundError('Part attachment', partId)
+            }
 
-          if (stillThere?.isOutput) {
-            throw new ValidationError(
-              'Cannot detach the output part. Set a different attachment as the output part first.',
-            )
-          }
-          throw new NotFoundError('Part attachment', partId)
-        }
-
-        return { success: true }
+            return { success: true }
+          },
+        )
       },
     ),
   ),
@@ -979,6 +1074,25 @@ app.get(
   ),
 )
 
+async function requireStepOperation(
+  tx: TransactionClient,
+  itemId: string,
+  operationId: string | null | undefined,
+) {
+  if (!operationId) return
+  const [operation] = await tx
+    .select({ id: workInstructionOperations.id })
+    .from(workInstructionOperations)
+    .where(
+      and(
+        eq(workInstructionOperations.id, operationId),
+        eq(workInstructionOperations.workInstructionId, itemId),
+      ),
+    )
+    .limit(1)
+  if (!operation) throw new NotFoundError('Operation', operationId)
+}
+
 // POST /api/work-instructions/:id/steps
 app.post(
   '/:id/steps',
@@ -989,90 +1103,69 @@ app.post(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: stepCreateSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            await requireStepOperation(tx, params.id, data.operationId)
 
-        // Verify work instruction exists
-        const [wi] = await db
-          .select()
-          .from(workInstructions)
-          .where(eq(workInstructions.itemId, params.id))
-          .limit(1)
+            // Get the max orderIndex to add at the end
+            const existingSteps = await tx
+              .select({ orderIndex: workInstructionSteps.orderIndex })
+              .from(workInstructionSteps)
+              .where(eq(workInstructionSteps.workInstructionId, params.id))
+              .orderBy(asc(workInstructionSteps.orderIndex))
 
-        if (!wi) {
-          throw new NotFoundError('Work Instruction', params.id)
-        }
+            const maxIndex =
+              existingSteps.length > 0
+                ? Math.max(...existingSteps.map((s) => s.orderIndex))
+                : -1
 
-        // Get the max orderIndex to add at the end
-        const existingSteps = await db
-          .select({ orderIndex: workInstructionSteps.orderIndex })
-          .from(workInstructionSteps)
-          .where(eq(workInstructionSteps.workInstructionId, params.id))
-          .orderBy(asc(workInstructionSteps.orderIndex))
+            const newOrderIndex =
+              data.orderIndex !== undefined ? data.orderIndex : maxIndex + 1
 
-        const maxIndex =
-          existingSteps.length > 0
-            ? Math.max(...existingSteps.map((s) => s.orderIndex))
-            : -1
+            // If inserting at a specific position, shift other steps
+            if (data.orderIndex !== undefined && data.orderIndex <= maxIndex) {
+              await tx
+                .update(workInstructionSteps)
+                .set({
+                  orderIndex: sql`${workInstructionSteps.orderIndex} + 1`,
+                })
+                .where(
+                  and(
+                    eq(workInstructionSteps.workInstructionId, params.id),
+                    gt(workInstructionSteps.orderIndex, data.orderIndex - 1),
+                  ),
+                )
+            }
 
-        const newOrderIndex =
-          data.orderIndex !== undefined ? data.orderIndex : maxIndex + 1
+            const stepId = randomUUID()
+            const content: StepContent = data.content || { blocks: [] }
 
-        // If inserting at a specific position, shift other steps
-        if (data.orderIndex !== undefined && data.orderIndex <= maxIndex) {
-          await db
-            .update(workInstructionSteps)
-            .set({
-              orderIndex: sql`${workInstructionSteps.orderIndex} + 1`,
-            })
-            .where(
-              and(
-                eq(workInstructionSteps.workInstructionId, params.id),
-                gt(workInstructionSteps.orderIndex, data.orderIndex - 1),
-              ),
+            const newStep = takeFirst(
+              await tx
+                .insert(workInstructionSteps)
+                .values({
+                  id: stepId,
+                  workInstructionId: params.id,
+                  orderIndex: newOrderIndex,
+                  title: data.title || null,
+                  content,
+                  operationId: data.operationId ?? null,
+                })
+                .returning(),
             )
-        }
 
-        if (data.operationId) {
-          const [operation] = await db
-            .select({ id: workInstructionOperations.id })
-            .from(workInstructionOperations)
-            .where(
-              and(
-                eq(workInstructionOperations.id, data.operationId),
-                eq(workInstructionOperations.workInstructionId, params.id),
-              ),
-            )
-            .limit(1)
-          if (!operation) {
-            throw new NotFoundError('Operation', data.operationId)
-          }
-        }
-
-        const stepId = randomUUID()
-        const content: StepContent = data.content || { blocks: [] }
-
-        const newStep = takeFirst(
-          await db
-            .insert(workInstructionSteps)
-            .values({
-              id: stepId,
-              workInstructionId: params.id,
-              orderIndex: newOrderIndex,
-              title: data.title || null,
-              content,
-              operationId: data.operationId ?? null,
+            return new Response(JSON.stringify({ data: { step: newStep } }), {
+              status: 201,
+              headers: {
+                'Content-Type': 'application/json',
+              },
             })
-            .returning(),
-        )
-
-        return new Response(JSON.stringify({ data: { step: newStep } }), {
-          status: 201,
-          headers: {
-            'Content-Type': 'application/json',
           },
-        })
-      },
+        ),
     ),
   ),
 )
@@ -1087,47 +1180,35 @@ app.put(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: stepsReorderSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            for (const step of data.steps) {
+              await tx
+                .update(workInstructionSteps)
+                .set({
+                  orderIndex: step.orderIndex,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(workInstructionSteps.id, step.id),
+                    eq(workInstructionSteps.workInstructionId, params.id),
+                  ),
+                )
+            }
+            const steps = await tx
+              .select()
+              .from(workInstructionSteps)
+              .where(eq(workInstructionSteps.workInstructionId, params.id))
+              .orderBy(asc(workInstructionSteps.orderIndex))
 
-        // Verify work instruction exists
-        const [wi] = await db
-          .select()
-          .from(workInstructions)
-          .where(eq(workInstructions.itemId, params.id))
-          .limit(1)
-
-        if (!wi) {
-          throw new NotFoundError('Work Instruction', params.id)
-        }
-
-        // Update each step's orderIndex
-        await db.transaction(async (tx) => {
-          for (const step of data.steps) {
-            await tx
-              .update(workInstructionSteps)
-              .set({
-                orderIndex: step.orderIndex,
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(workInstructionSteps.id, step.id),
-                  eq(workInstructionSteps.workInstructionId, params.id),
-                ),
-              )
-          }
-        })
-
-        // Return updated steps
-        const steps = await db
-          .select()
-          .from(workInstructionSteps)
-          .where(eq(workInstructionSteps.workInstructionId, params.id))
-          .orderBy(asc(workInstructionSteps.orderIndex))
-
-        return { steps }
-      },
+            return { steps }
+          },
+        ),
     ),
   ),
 )
@@ -1174,50 +1255,47 @@ app.put(
         access: ({ params, user }) => requireItemAccess(user.id, params.id),
         body: stepUpdateSchema,
       },
-      async ({ params, body: data, user }) => {
-        await requireEditableWorkInstruction(params.id, user.id)
+      async ({ params, body: data, request, user }) =>
+        writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            await requireStepOperation(tx, params.id, data.operationId)
+            const updateData: Partial<
+              typeof workInstructionSteps.$inferInsert
+            > = {
+              updatedAt: new Date(),
+            }
 
-        // Verify step exists and belongs to this work instruction
-        const [existing] = await db
-          .select()
-          .from(workInstructionSteps)
-          .where(
-            and(
-              eq(workInstructionSteps.id, params.stepId),
-              eq(workInstructionSteps.workInstructionId, params.id),
-            ),
-          )
-          .limit(1)
+            if (data.title !== undefined) {
+              updateData.title = data.title || null
+            }
+            if (data.content !== undefined) {
+              updateData.content = data.content
+            }
+            if (data.orderIndex !== undefined) {
+              updateData.orderIndex = data.orderIndex
+            }
+            if (data.operationId !== undefined) {
+              updateData.operationId = data.operationId
+            }
 
-        if (!existing) {
-          throw new NotFoundError('Step', params.stepId)
-        }
+            const [updatedStep] = await tx
+              .update(workInstructionSteps)
+              .set(updateData)
+              .where(
+                and(
+                  eq(workInstructionSteps.id, params.stepId),
+                  eq(workInstructionSteps.workInstructionId, params.id),
+                ),
+              )
+              .returning()
 
-        const updateData: Partial<typeof workInstructionSteps.$inferInsert> = {
-          updatedAt: new Date(),
-        }
-
-        if (data.title !== undefined) {
-          updateData.title = data.title || null
-        }
-        if (data.content !== undefined) {
-          updateData.content = data.content
-        }
-        if (data.orderIndex !== undefined) {
-          updateData.orderIndex = data.orderIndex
-        }
-        if (data.operationId !== undefined) {
-          updateData.operationId = data.operationId
-        }
-
-        const [updatedStep] = await db
-          .update(workInstructionSteps)
-          .set(updateData)
-          .where(eq(workInstructionSteps.id, params.stepId))
-          .returning()
-
-        return { step: updatedStep }
-      },
+            if (!updatedStep) throw new NotFoundError('Step', params.stepId)
+            return { step: updatedStep }
+          },
+        ),
     ),
   ),
 )
@@ -1228,45 +1306,42 @@ app.delete(
   adapt(
     apiHandler<{ id: string; stepId: string }>(
       { permission: ['work_instructions', 'update'] },
-      async ({ params, user }) => {
+      async ({ params, request, user }) => {
         await requireItemAccess(user.id, params.id)
-        await requireEditableWorkInstruction(params.id, user.id)
+        return writeWorkInstructionOperations(
+          params.id,
+          user.id,
+          request,
+          async (tx) => {
+            const [deleted] = await tx
+              .delete(workInstructionSteps)
+              .where(
+                and(
+                  eq(workInstructionSteps.id, params.stepId),
+                  eq(workInstructionSteps.workInstructionId, params.id),
+                ),
+              )
+              .returning({ orderIndex: workInstructionSteps.orderIndex })
+            if (!deleted) {
+              throw new NotFoundError('Step', params.stepId)
+            }
 
-        // Verify step exists
-        const [existing] = await db
-          .select()
-          .from(workInstructionSteps)
-          .where(
-            and(
-              eq(workInstructionSteps.id, params.stepId),
-              eq(workInstructionSteps.workInstructionId, params.id),
-            ),
-          )
-          .limit(1)
+            // Reorder remaining steps to fill the gap
+            await tx
+              .update(workInstructionSteps)
+              .set({
+                orderIndex: sql`${workInstructionSteps.orderIndex} - 1`,
+              })
+              .where(
+                and(
+                  eq(workInstructionSteps.workInstructionId, params.id),
+                  gt(workInstructionSteps.orderIndex, deleted.orderIndex),
+                ),
+              )
 
-        if (!existing) {
-          throw new NotFoundError('Step', params.stepId)
-        }
-
-        // Delete the step
-        await db
-          .delete(workInstructionSteps)
-          .where(eq(workInstructionSteps.id, params.stepId))
-
-        // Reorder remaining steps to fill the gap
-        await db
-          .update(workInstructionSteps)
-          .set({
-            orderIndex: sql`${workInstructionSteps.orderIndex} - 1`,
-          })
-          .where(
-            and(
-              eq(workInstructionSteps.workInstructionId, params.id),
-              gt(workInstructionSteps.orderIndex, existing.orderIndex),
-            ),
-          )
-
-        return { success: true }
+            return { success: true }
+          },
+        )
       },
     ),
   ),

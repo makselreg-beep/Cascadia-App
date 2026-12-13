@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { and, eq, ne, or } from 'drizzle-orm'
 import { ZodError } from 'zod'
 import { db, withTx } from '../../db'
+import { lockBomParentsForItemDeletion } from '../../services/bom-lock'
 import { branchItems, branches, designs, items } from '../../db/schema'
 import {
   ITEM_CREATED,
@@ -32,6 +33,7 @@ import '../type-handlers/init'
 import {
   AlreadyExistsError,
   BranchProtectionError,
+  ConflictError,
   InternalError,
   NotFoundError,
   PermissionDeniedError,
@@ -48,7 +50,11 @@ import {
 import { BranchService } from '../../services/BranchService'
 import { parseBaselineReleaseRevision } from '../../import/baseline-revision'
 import { CrossDesignReferenceService } from '../../services/CrossDesignReferenceService'
-import { releaseBranchLocks } from '../../services/checkout-locks'
+import {
+  assertCheckoutGeneration,
+  checkoutFence,
+  releaseBranchLocks,
+} from '../../services/checkout-locks'
 // Imported directly rather than through auth/access.ts, whose static
 // FileService import would recreate the ItemService <-> FileService cycle that
 // the dynamic import further down this file exists to break.
@@ -580,6 +586,16 @@ export class ItemService {
     })
   }
 
+  static async movePartToDesign(
+    id: string,
+    input: { targetDesignId: string; expectedSourceDesignId: string },
+    userId: string,
+  ) {
+    const { DesignTransferService } =
+      await import('../../services/DesignTransferService')
+    return DesignTransferService.movePart(id, input, userId)
+  }
+
   /**
    * Update an existing item
    *
@@ -596,6 +612,7 @@ export class ItemService {
     data: Partial<T>,
     userId: string,
     options?: {
+      checkoutGeneration?: string
       bypassBranchProtection?: boolean
       skipCommit?: boolean
       commitMessage?: string
@@ -774,6 +791,7 @@ export class ItemService {
           {
             branchId: branchInfo.branchId,
             itemId: id,
+            checkoutGeneration: options?.checkoutGeneration,
             changes: data,
             commitMessage:
               options?.commitMessage ??
@@ -822,7 +840,49 @@ export class ItemService {
 
     // Wrap all database operations in a transaction for atomicity — the
     // caller's, when it has one
+    const editBranch =
+      oldItem.designId && !options?.bypassBranchProtection && !isChangeOrder
+        ? (branchInfo?.branchId ??
+          (await BranchService.getMainBranch(oldItem.designId))?.id)
+        : undefined
     return withTx(options?.tx, async (tx) => {
+      if (editBranch) {
+        const currentBranch = await BranchService.getByIdForUpdate(
+          editBranch,
+          tx,
+        )
+        if (
+          !currentBranch ||
+          currentBranch.isLocked ||
+          currentBranch.isArchived
+        ) {
+          throw new ValidationError('The checkout branch is no longer editable')
+        }
+        const [checkout] = await tx
+          .select()
+          .from(branchItems)
+          .where(
+            and(
+              eq(branchItems.branchId, editBranch),
+              eq(branchItems.itemMasterId, oldItem.masterId),
+            ),
+          )
+          .for('update')
+        if (
+          (branchInfo ||
+            options?.checkoutGeneration ||
+            checkout?.checkedOutBy) &&
+          (!checkout ||
+            checkout.currentItemId !== oldItem.id ||
+            checkout.checkedOutBy !== userId)
+        ) {
+          throw new ValidationError('The item checkout changed before save')
+        }
+        assertCheckoutGeneration(
+          checkout?.checkoutGeneration ?? null,
+          options?.checkoutGeneration,
+        )
+      }
       // Update base item - only update fields that are provided
       const updateData: any = {
         modifiedBy: userId,
@@ -840,7 +900,27 @@ export class ItemService {
         updateData.attributes = data.attributes
       }
 
-      await tx.update(items).set(updateData).where(eq(items.id, id))
+      const updatedRows = await tx
+        .update(items)
+        .set(updateData)
+        .where(
+          and(
+            eq(items.id, id),
+            oldItem.itemType === 'Part' && oldItem.designId
+              ? eq(items.designId, oldItem.designId)
+              : undefined,
+          ),
+        )
+        .returning({ id: items.id })
+      if (
+        updatedRows.length === 0 &&
+        oldItem.itemType === 'Part' &&
+        oldItem.designId
+      ) {
+        throw new ConflictError(
+          'The part Design changed before saving. Refresh and retry.',
+        )
+      }
 
       // Update type-specific data
       await this.updateTypeSpecificData(oldItem.itemType, id, data, tx)
@@ -1151,7 +1231,14 @@ export class ItemService {
 
         await this.retireOwnedBranches(id, userId, tx)
         await this.releaseBranchTracking(item, id, tx)
-        await tx.delete(items).where(eq(items.id, id))
+        await lockBomParentsForItemDeletion(tx, [id])
+        const [deleted] = await tx
+          .delete(items)
+          .where(and(eq(items.id, id), checkoutFence(items.lockGeneration)))
+          .returning({ id: items.id })
+        if (!deleted) {
+          throw new ValidationError('Unlock the item before deleting it')
+        }
         await publishDomainEvent(tx, ITEM_DELETED, {
           actorId: userId,
           subject: { id, masterId: item.masterId },
@@ -1268,12 +1355,14 @@ export class ItemService {
         branchName: branches.name,
         branchType: branches.branchType,
         isArchived: branches.isArchived,
+        checkoutGeneration: branchItems.checkoutGeneration,
       })
       .from(branchItems)
       .innerJoin(branches, eq(branchItems.branchId, branches.id))
       .where(
         or(eq(branchItems.currentItemId, id), eq(branchItems.baseItemId, id)),
       )
+      .for('update', { of: branchItems })
 
     if (tracking.length === 0) return
 
@@ -1307,6 +1396,9 @@ export class ItemService {
       : undefined
 
     for (const row of tracking) {
+      if (row.currentItemId === id && row.checkoutGeneration !== null) {
+        throw new ValidationError('Check in the item before deleting it')
+      }
       if (row.currentItemId === id && !survivor) {
         // Nothing left of this master on the branch — the row tracks nothing.
         await tx.delete(branchItems).where(eq(branchItems.id, row.rowId))
@@ -1882,12 +1974,14 @@ export class ItemService {
     branchId: string,
     commitMessage: string,
     userId: string,
+    generation?: string,
   ): Promise<typeof commits.$inferSelect> {
     return CheckoutService.deleteOnBranch(
       itemMasterId,
       branchId,
       commitMessage,
       userId,
+      generation,
     )
   }
 

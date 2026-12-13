@@ -399,12 +399,13 @@ describe('structure event emission', () => {
       eco.id,
       user.id,
     )
-    await CheckoutService.checkout(
+    const checkout = await CheckoutService.checkout(
       { branchId: branch.id, itemMasterId: parent.masterId! },
       user.id,
     )
     await CheckoutService.saveChanges(
       {
+        checkoutGeneration: checkout.checkoutGeneration!,
         branchId: branch.id,
         itemId: parent.id,
         changes: { name: 'Renamed parent' },

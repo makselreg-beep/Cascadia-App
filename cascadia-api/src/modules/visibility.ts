@@ -9,6 +9,7 @@ import {
   disabledItemTypes,
 } from './enablement'
 import type { SQL } from 'drizzle-orm'
+import type { TransactionClient } from '@/db'
 import { db } from '@/db'
 import { designs, items } from '@/db/schema'
 
@@ -117,9 +118,10 @@ export async function isModuleHiddenDesign(designId: string): Promise<boolean> {
  */
 export async function assertDesignModuleVisible(
   designId: string,
+  tx?: TransactionClient,
 ): Promise<void> {
   if (disabledDesignTypes().length === 0) return
-  const [row] = await db
+  const [row] = await (tx ?? db)
     .select({ designType: designs.designType })
     .from(designs)
     .where(eq(designs.id, designId))

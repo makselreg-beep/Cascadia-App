@@ -96,6 +96,7 @@ export interface FileRecord {
   isLatestVersion: boolean
   isCheckedOut: boolean
   checkedOutBy: string | null
+  checkoutGeneration?: string | null
   uploadedBy: string
   uploadedAt: string
   metadata?: any
@@ -237,6 +238,14 @@ export function FileList({
         throw await apiErrorFromResponse(response, 'Checkout failed')
       }
 
+      const { data } = (await response.json()) as {
+        data: { checkoutGeneration: string }
+      }
+      sessionStorage.setItem(
+        'cascadia:file-checkout:' + fileId,
+        data.checkoutGeneration,
+      )
+
       // Reload files to get updated status
       await loadFiles()
       onFileCheckedOut?.(fileId)
@@ -245,7 +254,14 @@ export function FileList({
     }
   }
 
+  const checkoutHeaders = (fileId: string) => {
+    const generation = sessionStorage.getItem(
+      'cascadia:file-checkout:' + fileId,
+    )
+    return generation ? { 'checkout-generation': generation } : undefined
+  }
   const handleCheckIn = (fileId: string) => {
+    const headers = checkoutHeaders(fileId)
     const input = document.createElement('input')
     input.type = 'file'
 
@@ -260,6 +276,7 @@ export function FileList({
         const response = await fetch(`/api/v1/files/${fileId}/checkin`, {
           method: 'POST',
           body: formData,
+          headers,
         })
 
         if (!response.ok) {
@@ -267,6 +284,7 @@ export function FileList({
         }
 
         await loadFiles()
+        sessionStorage.removeItem('cascadia:file-checkout:' + fileId)
         onFileCheckedIn?.(fileId)
       } catch (err) {
         handleError(err, { title: 'Check-in failed' })
@@ -277,9 +295,11 @@ export function FileList({
   }
 
   const handleUnlockWithoutChanges = async (fileId: string) => {
+    const headers = checkoutHeaders(fileId)
     try {
       const response = await fetch(`/api/v1/files/${fileId}/checkin`, {
         method: 'POST',
+        headers,
       })
 
       if (!response.ok) {
@@ -287,13 +307,17 @@ export function FileList({
       }
 
       await loadFiles()
+      const key = 'cascadia:file-checkout:' + fileId
+      if (sessionStorage.getItem(key) === headers?.['checkout-generation']) {
+        sessionStorage.removeItem(key)
+      }
       onFileCheckedIn?.(fileId)
     } catch (err) {
       handleError(err, { title: 'Unlock failed' })
     }
   }
 
-  const handleForceUnlock = (fileId: string) => {
+  const handleForceUnlock = (fileId: string, generation?: string | null) => {
     confirm({
       title: 'Force Unlock File',
       description:
@@ -304,6 +328,9 @@ export function FileList({
         try {
           const response = await fetch(`/api/v1/files/${fileId}/force-unlock`, {
             method: 'POST',
+            headers: generation
+              ? { 'checkout-generation': generation }
+              : undefined,
           })
 
           if (!response.ok) {
@@ -774,7 +801,9 @@ export function FileList({
               <Button
                 variant="ghost"
                 size="icon"
-                onClick={() => handleForceUnlock(file.id)}
+                onClick={() =>
+                  handleForceUnlock(file.id, file.checkoutGeneration)
+                }
                 title="Force Unlock (Admin)"
                 className="text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
               >

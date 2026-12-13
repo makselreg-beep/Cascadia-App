@@ -46,10 +46,17 @@ function SystemElementDetailPage() {
 
   if (!element) return null
 
-  const handleSave = async (updated: SystemElement) => {
+  const handleSave = async (
+    updated: SystemElement,
+    _branchId?: string,
+    checkoutGeneration?: string,
+  ) => {
     if (!element.id) return
     await apiFetch(`/api/v1/system-elements/${element.id}`, {
       method: 'PUT',
+      headers: checkoutGeneration
+        ? { 'checkout-generation': checkoutGeneration }
+        : undefined,
       body: JSON.stringify(updated),
     })
     showSuccess(

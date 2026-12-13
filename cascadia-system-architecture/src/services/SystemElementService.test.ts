@@ -292,8 +292,7 @@ describe('SystemElementService', () => {
 
   /**
    * Check `item` out to the branch the way the checkout routes do: mint the
-   * revision working copy, then take the lock. The working copy the branch
-   * now holds is returned.
+   * revision working copy, then return the generation issued by checkout.
    */
   async function checkout(
     item: PersistedItem,
@@ -304,24 +303,12 @@ describe('SystemElementService', () => {
       'item row',
     )
     await CheckoutService.ensureRevisionWorkingCopy(source, branchId, user.id)
-    await CheckoutService.checkout(
+    const held = await CheckoutService.checkout(
       { itemMasterId: item.masterId, branchId },
       user.id,
     )
-    const row = takeFirst(
-      await testDb.db
-        .select({ currentItemId: branchItems.currentItemId })
-        .from(branchItems)
-        .where(
-          and(
-            eq(branchItems.branchId, branchId),
-            eq(branchItems.itemMasterId, item.masterId),
-          ),
-        )
-        .limit(1),
-      'branch row',
-    )
-    return row.currentItemId!
+    expect(held.currentItemId).toBeTruthy()
+    return held.checkoutGeneration!
   }
 
   /** Approve (skipping the workflow, as the merge suite does) and merge. */
@@ -783,19 +770,64 @@ describe('SystemElementService', () => {
     // and a second interface between the same two elements is simply a
     // second item — named by main's ids, landing on the branch's rows.
     const { changeOrder, branchId } = await createChangeOrder()
-    await checkout(power, branchId)
-    await checkout(avionics, branchId)
+    const previousPowerGeneration = await checkout(power, branchId)
+    await CheckoutService.checkin(
+      power.masterId,
+      branchId,
+      user.id,
+      previousPowerGeneration,
+    )
+    const powerCheckout = await CheckoutService.checkout(
+      { itemMasterId: power.masterId, branchId },
+      user.id,
+    )
+    const avionicsGeneration = await checkout(avionics, branchId)
+    const powerScope = {
+      branchId,
+      checkoutGeneration: powerCheckout.checkoutGeneration!,
+    }
+    const portInput = { name: 'J2', direction: 'inout' } as const
+    await expect(
+      SystemElementService.addPort(power.id, portInput, user.id, { branchId }),
+    ).rejects.toThrow('Checkout generation changed')
+    const powerPort = await SystemElementService.addPort(
+      power.id,
+      portInput,
+      user.id,
+      powerScope,
+    )
+    const avionicsPort = await SystemElementService.addPort(
+      avionics.id,
+      { name: 'CAN A', direction: 'inout' },
+      user.id,
+      { branchId, checkoutGeneration: avionicsGeneration },
+    )
+    await expect(
+      SystemElementService.updatePort(
+        power.id,
+        powerPort.id,
+        { name: 'Stale edit' },
+        user.id,
+        { branchId, checkoutGeneration: previousPowerGeneration },
+      ),
+    ).rejects.toThrow('Checkout generation changed')
+    await expect(
+      SystemElementService.updatePort(
+        power.id,
+        powerPort.id,
+        { description: 'ECO port' },
+        user.id,
+        powerScope,
+      ),
+    ).resolves.toMatchObject({ name: 'J2', description: 'ECO port' })
     await InterfaceService.connect(
       designId,
       {
         name: 'CAN',
         kind: 'data',
         ends: [
-          { elementId: power.id, newPort: { name: 'J2', direction: 'inout' } },
-          {
-            elementId: avionics.id,
-            newPort: { name: 'CAN A', direction: 'inout' },
-          },
+          { elementId: power.id, portId: powerPort.id },
+          { elementId: avionics.id, portId: avionicsPort.id },
         ],
       },
       user.id,
@@ -822,9 +854,7 @@ describe('SystemElementService', () => {
 
     // A port removed on the branch leaves the released interface attached
     // to nothing there — reported, not silently dropped — and main unmoved.
-    await SystemElementService.removePort(power.id, out.id, user.id, {
-      branchId,
-    })
+    await SystemElementService.removePort(power.id, out.id, user.id, powerScope)
     expect(
       (await interfacesAt(onBranch(branchId))).find(
         (item) => item.name === '28 V bus',
@@ -839,7 +869,7 @@ describe('SystemElementService', () => {
       power.id,
       { name: 'J1', direction: 'out' },
       user.id,
-      { branchId },
+      powerScope,
     )
 
     await release(changeOrder)

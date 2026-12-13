@@ -120,9 +120,11 @@ export function deleteItemByIntent({
   itemId,
   mainDeletePath,
   intent,
+  checkoutGeneration,
 }: {
   itemId: string
   mainDeletePath: string
+  checkoutGeneration?: string
   intent: ItemDeleteIntent
 }): Promise<unknown> {
   if (intent.kind === 'change-order') {
@@ -138,7 +140,12 @@ export function deleteItemByIntent({
 
   if (intent.kind === 'branch') {
     const query = new URLSearchParams({ branchId: intent.branchId })
-    return apiFetch(`/api/v1/items/${itemId}?${query}`, { method: 'DELETE' })
+    return apiFetch(`/api/v1/items/${itemId}?${query}`, {
+      method: 'DELETE',
+      headers: checkoutGeneration
+        ? { 'checkout-generation': checkoutGeneration }
+        : undefined,
+    })
   }
 
   return apiFetch(mainDeletePath, { method: 'DELETE' })

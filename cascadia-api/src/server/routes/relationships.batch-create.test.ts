@@ -311,35 +311,53 @@ describe('relationships batch-create', () => {
     )
   })
 
-  it('rejects a BOM target from another engineering design before replacing', async () => {
+  it('creates a Child Part between Engineering Designs and rejects the reverse BOM cycle', async () => {
     const parent = await createPart('Assembly')
-    const existing = await createPart('Existing child')
     const foreignDesignId = await createDesign('Engineering', 'FOREIGN')
     const foreign = await createPart('Foreign child', foreignDesignId)
 
-    expect(
-      (
-        await batchCreate({
-          relationships: [bomLine(parent.id, existing.id, 10)],
-        })
-      ).status,
-    ).toBe(201)
-
-    const response = await batchCreate({
-      replaceExisting: true,
-      relationships: [bomLine(parent.id, foreign.id, 20)],
+    const headers = { 'Content-Type': 'application/json', Cookie: cookie }
+    const response = await app.request(
+      `/api/v1/items/${parent.id}/relationships`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          targetId: foreign.id,
+          relationshipType: 'Child Part',
+          quantity: 1,
+          findNumber: 20,
+        }),
+      },
+    )
+    expect(response.status).toBe(201)
+    const edge = takeFirst(
+      await testDb.db
+        .select()
+        .from(itemRelationships)
+        .where(eq(itemRelationships.sourceId, parent.id)),
+    )
+    expect(edge).toMatchObject({
+      relationshipType: 'Child Part',
+      targetId: foreign.id,
+      findNumber: 20,
     })
 
-    expect(response.status).toBe(400)
-    const body = (await response.json()) as ErrorBody
-    expect(body.error.code).toBe('VALIDATION_FAILED')
-    expect(body.error.fieldErrors?.[0]).toMatchObject({
-      field: 'relationships[0].targetId',
-      code: 'BOM_TARGET_OUT_OF_SCOPE',
+    const edit = await app.request(`/api/v1/relationships/${edge.id}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ findNumber: 30 }),
     })
+    expect(edit.status).toBe(200)
     expect(await storedBom(parent.id)).toEqual([
-      { targetId: existing.id, findNumber: 10 },
+      { targetId: foreign.id, findNumber: 30 },
     ])
+
+    const cycle = await batchCreate({
+      relationships: [bomLine(foreign.id, parent.id, 10)],
+    })
+    expect(cycle.status).toBe(400)
+    expect(await storedBom(foreign.id)).toEqual([])
   })
 
   it('allows a Library part as a cross-design BOM target', async () => {

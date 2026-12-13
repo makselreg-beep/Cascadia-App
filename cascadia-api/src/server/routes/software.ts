@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
+import { checkoutGenerationSchema } from '@cascadia/commons/services/types/checkout-generation'
 import { Hono } from 'hono'
 import { desc, eq } from 'drizzle-orm'
 import { z } from 'zod'
@@ -103,11 +104,16 @@ app.put(
           request: { params: softwareIdParamSchema },
         },
       },
-      async ({ params, body, user }) => {
+      async ({ request, params, body, user }) => {
         const sw = await ItemService.update<Software>(
           params.id,
           body as Partial<Software>,
           user.id,
+          {
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { software: sw }
       },
@@ -261,7 +267,7 @@ app.put(
           request: { params: softwareIdParamSchema },
         },
       },
-      async ({ body, params, user }) => {
+      async ({ request, body, params, user }) => {
         // Ahead of the checkout gate, so a caller outside the program gets 403
         // rather than 409 — which should not be their answer.
         await requireItemAccess(user.id, params.id)
@@ -275,6 +281,9 @@ app.put(
             body.path,
             data,
             user.id,
+            checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
           )
         // The stored path, not the requested one: the service normalizes
         // separators and a leading './' before writing the entry, and a
@@ -313,6 +322,9 @@ app.delete(
             params.id,
             query.path,
             user.id,
+            checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
           )
         return {
           draftManifestId: manifest.id,
@@ -337,7 +349,7 @@ app.post(
           request: { params: softwareIdParamSchema },
         },
       },
-      async ({ body, params, user }) => {
+      async ({ request, body, params, user }) => {
         await requireItemAccess(user.id, params.id)
         const { item, manifest, path } =
           await SoftwareSourceService.renameFileInDraft(
@@ -345,6 +357,9 @@ app.post(
             body.fromPath,
             body.toPath,
             user.id,
+            checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
           )
         // The stored destination, not the requested one — see the PUT above.
         return {
@@ -371,12 +386,15 @@ app.post(
           request: { params: softwareIdParamSchema },
         },
       },
-      async ({ body, params, user }) => {
+      async ({ request, body, params, user }) => {
         await requireItemAccess(user.id, params.id)
         const { item, manifest } = await SoftwareSourceService.commitDraft(
           params.id,
           body.message,
           user.id,
+          checkoutGenerationSchema
+            .optional()
+            .parse(request.headers.get('checkout-generation') ?? undefined),
         )
         return {
           itemId: item.id,
@@ -400,11 +418,14 @@ app.post(
           request: { params: softwareIdParamSchema },
         },
       },
-      async ({ params, user }) => {
+      async ({ request, params, user }) => {
         await requireItemAccess(user.id, params.id)
         const item = await SoftwareSourceService.discardDraft(
           params.id,
           user.id,
+          checkoutGenerationSchema
+            .optional()
+            .parse(request.headers.get('checkout-generation') ?? undefined),
         )
         return { itemId: item.id, draftManifestId: null }
       },
@@ -490,7 +511,12 @@ app.post(
             params.id,
             first.data,
             user.id,
-            { replace },
+            {
+              replace,
+              checkoutGeneration: checkoutGenerationSchema
+                .optional()
+                .parse(request.headers.get('checkout-generation') ?? undefined),
+            },
           )
           return { import: toImportResponse(result) }
         }
@@ -499,7 +525,12 @@ app.post(
           params.id,
           uploads,
           user.id,
-          { replace },
+          {
+            replace,
+            checkoutGeneration: checkoutGenerationSchema
+              .optional()
+              .parse(request.headers.get('checkout-generation') ?? undefined),
+          },
         )
         return { import: toImportResponse(result) }
       },

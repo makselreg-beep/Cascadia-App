@@ -109,7 +109,11 @@ interface InterfaceDetailProps {
   defaultDesignId?: string
   /** The branch a new interface is created on, when the caller was viewing one. */
   defaultBranchId?: string
-  onSave: (iface: InterfaceItem, branchId?: string) => Promise<void>
+  onSave: (
+    iface: InterfaceItem,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onDelete?: () => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
@@ -220,7 +224,7 @@ export function InterfaceDetail({
       setIsCheckoutDialogOpen(true)
       return
     }
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -254,7 +258,7 @@ export function InterfaceDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave(iface, branchId)
+    await onSave(iface, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       if (editLock.heldByMe) {
         try {

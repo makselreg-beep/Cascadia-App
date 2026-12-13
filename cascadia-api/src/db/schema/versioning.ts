@@ -16,6 +16,7 @@ import {
 import { relations } from 'drizzle-orm'
 import { designs } from './designs'
 import { users } from './users'
+import { checkoutGeneration } from './checkout-generations'
 // Module cycle with items.ts (items references branches/commits back), and
 // in-file branches⇄commits⇄tags cycles. All safe because every such
 // reference sits inside a lazy `.references(() => ...)` callback, which
@@ -229,6 +230,7 @@ export const branchItems = pgTable(
     // Checkout status
     checkedOutBy: uuid('checked_out_by').references(() => users.id),
     checkedOutAt: timestamp('checked_out_at', { withTimezone: true }),
+    checkoutGeneration: checkoutGeneration('checkout_generation'),
   },
   (table) => [
     unique('branch_items_unique').on(table.branchId, table.itemMasterId),

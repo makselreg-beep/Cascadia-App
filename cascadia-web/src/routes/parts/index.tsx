@@ -34,6 +34,7 @@ import {
 } from '@/query'
 import { apiFetch } from '@/api/client'
 import { LifecycleStateCards } from '@/components/items/LifecycleStateCards'
+import { partCheckoutStatusesQuery } from '@/query/options/part-checkout-statuses'
 
 // Search schema for URL validation
 const partsSearchSchema = z.object({
@@ -44,6 +45,7 @@ const partsSearchSchema = z.object({
   pageSize: z.coerce.number().int().positive().optional(),
   filter_state: z.coerce.string().optional(),
   filter_partType: z.coerce.string().optional(),
+  filter_designName: z.coerce.string().optional(),
   programId: z.string().uuid().optional(),
   designId: z.string().uuid().optional(),
   // Version context params
@@ -119,6 +121,12 @@ function PartsListPage() {
   } = useServerDataGrid<Part>({
     query: itemGridQuery<Part>(filters),
   })
+  const checkoutStatuses = useQuery(
+    partCheckoutStatusesQuery(
+      parts.flatMap((part) => (part.id ? [part.id] : [])),
+      searchParams.branch,
+    ),
+  )
 
   // Navigate to detail page for editing
   const handleEditPart = (part: Part) => {
@@ -230,6 +238,10 @@ function PartsListPage() {
         <CardContent>
           <PartTable
             items={parts}
+            designs={designs}
+            checkoutStatuses={checkoutStatuses.data}
+            checkoutStatusesLoading={checkoutStatuses.isPending}
+            canSortFilterDesign={!selectedDesignId}
             onEdit={handleEditPart}
             onDelete={handleDeletePart}
             // Server-side operations with URL state sync

@@ -4,6 +4,7 @@
 import { eq, inArray } from 'drizzle-orm'
 import { AccessControlService } from './AccessControlService'
 import { itemAccessRuleOf } from './item-access-rules'
+import type { TransactionClient } from '@/db'
 import { assertItemTypeEnabled } from '@/modules/enablement'
 import { assertDesignModuleVisible } from '@/modules/visibility'
 import { BranchService } from '@/services/BranchService'
@@ -26,8 +27,13 @@ import { NotFoundError, PermissionDeniedError, ValidationError } from '@/errors'
 export async function requireDesignAccess(
   userId: string,
   designId: string,
+  tx?: TransactionClient,
 ): Promise<void> {
-  const canAccess = await AccessControlService.canAccessDesign(userId, designId)
+  const canAccess = await AccessControlService.canAccessDesign(
+    userId,
+    designId,
+    tx,
+  )
   if (!canAccess) {
     throw new PermissionDeniedError('design', 'read')
   }
@@ -37,7 +43,7 @@ export async function requireDesignAccess(
   // which reaches this gate through `requireItemAccess`. Asked after the
   // access check, so a caller who could not have read the design learns
   // nothing new from the refusal.
-  await assertDesignModuleVisible(designId)
+  await assertDesignModuleVisible(designId, tx)
 }
 
 /**
@@ -172,14 +178,15 @@ export async function requireChangeOrderAccess(
 export async function requireBranchAccess(
   userId: string,
   branchId: string,
+  tx?: TransactionClient,
 ): Promise<{
   branch: NonNullable<Awaited<ReturnType<typeof BranchService.getById>>>
   designId: string
 }> {
-  const branch = await BranchService.getById(branchId)
+  const branch = await BranchService.getById(branchId, tx)
   if (!branch) throw new PermissionDeniedError('branch', 'read')
 
-  await requireDesignAccess(userId, branch.designId)
+  await requireDesignAccess(userId, branch.designId, tx)
   return { branch, designId: branch.designId }
 }
 
@@ -257,10 +264,13 @@ export async function requireBranchAccess(
 export async function requireItemAccess(
   userId: string,
   itemOrId: string | typeof items.$inferSelect,
+  tx?: TransactionClient,
 ): Promise<typeof items.$inferSelect> {
   const item =
     typeof itemOrId === 'string'
-      ? await db.query.items.findFirst({ where: eq(items.id, itemOrId) })
+      ? await (tx ?? db).query.items.findFirst({
+          where: eq(items.id, itemOrId),
+        })
       : itemOrId
 
   if (!item) {
@@ -293,7 +303,7 @@ export async function requireItemAccess(
     return item
   }
 
-  if (item.designId) await requireDesignAccess(userId, item.designId)
+  if (item.designId) await requireDesignAccess(userId, item.designId, tx)
   return item
 }
 

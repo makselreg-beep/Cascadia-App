@@ -6,6 +6,8 @@ import { useCallback } from 'react'
 import { Edit, Eye, MoreVertical, Trash2 } from 'lucide-react'
 import { PartThumbnail } from './PartThumbnail'
 import type { Part } from '@cascadia/commons/items/types/part'
+import type { Design } from '@cascadia/commons/types/design'
+import type { PartCheckoutStatus } from '@/query/options/part-checkout-statuses'
 import type {
   ColumnFiltersState,
   DataGridColumn,
@@ -28,9 +30,14 @@ import {
 } from '@/components/ui/ContextMenu'
 import { StateBadge } from '@/components/items/StateBadge'
 import { useLifecyclePhases } from '@/hooks/useLifecyclePhases'
+import { partCheckoutLabel } from '@/query/options/part-checkout-statuses'
 
 interface PartTableProps {
   items: Array<Part>
+  designs: Array<Design>
+  checkoutStatuses?: ReadonlyMap<string, PartCheckoutStatus>
+  checkoutStatusesLoading: boolean
+  canSortFilterDesign: boolean
   onEdit?: (part: Part) => void
   onDelete?: (part: Part) => void
   // Initial state from URL (uncontrolled - just sets starting values)
@@ -56,6 +63,10 @@ interface PartTableProps {
 
 export function PartTable({
   items,
+  designs,
+  checkoutStatuses,
+  checkoutStatusesLoading,
+  canSortFilterDesign,
   onEdit,
   onDelete,
   defaultSorting,
@@ -82,6 +93,7 @@ export function PartTable({
     label: state.name,
     value: state.id,
   }))
+  const designsById = new Map(designs.map((design) => [design.id, design]))
 
   const columns: Array<DataGridColumn<Part>> = [
     {
@@ -130,6 +142,52 @@ export function PartTable({
       filterType: 'text',
       filterPlaceholder: 'Filter...',
       cell: ({ getValue }) => (getValue() as string) || '-',
+    },
+    {
+      id: 'designName',
+      header: 'Design',
+      accessorFn: (part) => designsById.get(part.designId)?.name ?? '',
+      enableSorting: canSortFilterDesign,
+      enableFiltering: canSortFilterDesign,
+      filterType: 'text',
+      filterPlaceholder: 'Design name or code',
+      cell: ({ row }) => {
+        const design = designsById.get(row.original.designId)
+        if (!design) return '—'
+        return (
+          <Link
+            to="/designs/$id"
+            params={{ id: design.id }}
+            className="text-sky-600 hover:underline dark:text-sky-400"
+          >
+            {design.name}
+          </Link>
+        )
+      },
+    },
+    {
+      id: 'checkoutStatus',
+      header: 'Checkout Status',
+      enableSorting: false,
+      enableFiltering: false,
+      cell: ({ row }) => {
+        const id = row.original.id
+        const status = id ? checkoutStatuses?.get(id) : undefined
+        if (!status) return checkoutStatusesLoading ? 'Loading…' : '—'
+        return (
+          <Badge
+            variant={
+              status.status === 'own'
+                ? 'success'
+                : status.status === 'other'
+                  ? 'warning'
+                  : 'outline'
+            }
+          >
+            {partCheckoutLabel(status)}
+          </Badge>
+        )
+      },
     },
     {
       id: 'configurable',

@@ -753,6 +753,16 @@ export class ItemSearchService {
     columnId: string,
     filterValue: string | Array<string> | { min?: number; max?: number },
   ): SQL<unknown> | null {
+    if (
+      type === 'Part' &&
+      columnId === 'designName' &&
+      typeof filterValue === 'string'
+    ) {
+      const pattern = likeContains(filterValue)
+      return sql`exists (select 1 from ${designs}
+        where ${designs.id} = ${items.designId}
+        and (${designs.name} ilike ${pattern} or ${designs.code} ilike ${pattern}))`
+    }
     // Map column IDs to database columns
     // Base item columns
     const baseColumns: Record<string, any> = {
@@ -883,6 +893,11 @@ export class ItemSearchService {
     }
 
     const direction = criteria.sortDirection === 'asc' ? asc : desc
+
+    if (type === 'Part' && criteria.sortField === 'designName') {
+      const name = sql`(select lower(${designs.name}) from ${designs} where ${designs.id} = ${items.designId})`
+      return paginatedOrderBy(sql`${direction(name)} nulls last`, items.id)
+    }
 
     // Map sort field to database column
     // Base item columns

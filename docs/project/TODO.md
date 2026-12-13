@@ -1,0 +1,12 @@
+# Project backlog
+
+Last reconciled: 2026-12-11
+
+1. **Next — stabilize the deployed PLM.** Verify Part and ECO/release flows, foreign-owner checkout status, individual and assembly checkout/check-in, and Move to Design using approved test records. Run the focused PostgreSQL races for overlapping assembly checkout, lock takeover and BOM replacement in an approved isolated test target. Record the observed results in the development log.
+2. **CAD Check-in.** Exercise prepare, upload, finalize, abort, retry, tombstone races and storage failure recovery with PostgreSQL and fault-injected storage. Define a durable application journal and cleanup strategy before broadening finalize. Keep CAD-driven BOM writes disabled until transactional diff, explicit completeness, and concurrent-edit protection are verified.
+3. **Windows CAD Bridge.** Define the local workspace and persist original checkout generations. Build the manifest adapter around stable PLM and occurrence IDs. Handle required uploads, conflicts, unresolved mappings and abort.
+4. **KOMPAS-3D.** Implement the adapter using the supported KOMPAS API. Prove one end-to-end Part check-in and one assembly check-in.
+5. **Assemblies and file dependencies.** Verify nested cross-Design BOM, Library behavior, moved File Versions, and the ability to open an assembly with its exact component references and historical versions.
+6. **Manufacturing.** Run the existing PostgreSQL rollback and concurrency scenarios for instructions, operations, steps and Part attachments. Verify the edited instruction and downstream work-order flow before expanding production integration.
+
+Checkout generations, the group checkout implementation, the Parts UI, transactional Design transfer, shared BOM locking and migrations through 0020 are implemented. Implementation, isolated validation and live verification are tracked separately in [project state](PROJECT_STATE.md).

@@ -5,6 +5,7 @@ import { and, eq, inArray } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { db } from '../db'
 import { itemRelationships, items } from '../db/schema'
+import type { TransactionClient } from '../db'
 import type { BranchProtectionScope } from '@cascadia/commons/types/program'
 
 /**
@@ -32,9 +33,10 @@ import type { BranchProtectionScope } from '@cascadia/commons/types/program'
  */
 export async function isBranchProtectionExempt(
   itemType: string,
+  tx?: TransactionClient,
 ): Promise<boolean> {
   const { LifecycleService } = await import('../services/LifecycleService')
-  const lifecycleType = await LifecycleService.getLifecycleType(itemType)
+  const lifecycleType = await LifecycleService.getLifecycleType(itemType, tx)
   return lifecycleType === 'Free' || lifecycleType === 'Driving'
 }
 
@@ -167,10 +169,11 @@ function refuse(
  */
 export async function canEditOnMain(
   target: MainEditTarget,
+  tx?: TransactionClient,
 ): Promise<MainEditDecision> {
   if (
     target.itemType !== null &&
-    (await isBranchProtectionExempt(target.itemType))
+    (await isBranchProtectionExempt(target.itemType, tx))
   ) {
     return ALLOWED
   }
@@ -179,12 +182,13 @@ export async function canEditOnMain(
   // matters: this runs on every content edit, and most of them are on an
   // unreleased design.
   const { BranchService } = await import('../services/BranchService')
-  if (!(await BranchService.isMainBranchProtected(target.designId))) {
+  if (!(await BranchService.isMainBranchProtected(target.designId, tx))) {
     return ALLOWED
   }
 
   if (
-    (await BranchService.getBranchProtectionScope(target.designId)) === 'design'
+    (await BranchService.getBranchProtectionScope(target.designId, tx)) ===
+    'design'
   ) {
     return refuse(
       'design-protected',
@@ -198,11 +202,11 @@ export async function canEditOnMain(
   // The row being written, or the state a new item will start in.
   const state =
     isNew && target.state === undefined && target.itemType !== null
-      ? await LifecycleService.getInitialStateId(target.itemType)
+      ? await LifecycleService.getInitialStateId(target.itemType, tx)
       : target.state
   if (
     target.itemType !== null &&
-    (await LifecycleService.isReleasedFamilyState(target.itemType, state))
+    (await LifecycleService.isReleasedFamilyState(target.itemType, state, tx))
   ) {
     return refuse(
       'item-released',
@@ -218,12 +222,14 @@ export async function canEditOnMain(
   const onMain = await VersionResolver.getReleasedVersion(
     target.masterId,
     target.designId,
+    tx,
   )
   if (
     onMain &&
     (await LifecycleService.isReleasedFamilyState(
       onMain.itemType,
       onMain.state,
+      tx,
     ))
   ) {
     return refuse(
@@ -235,6 +241,7 @@ export async function canEditOnMain(
   const ancestor = await findReleasedAncestorOnMain(
     target.masterId,
     target.designId,
+    tx,
   )
   if (ancestor) {
     return refuse(
@@ -266,13 +273,14 @@ export async function canEditOnMain(
 async function findReleasedAncestorOnMain(
   masterId: string,
   designId: string,
+  tx?: TransactionClient,
 ): Promise<{ itemId: string; masterId: string; itemNumber: string } | null> {
   const { LifecycleService } = await import('../services/LifecycleService')
   const parent = alias(items, 'protection_parent')
   const child = alias(items, 'protection_child')
 
   const parentsOf = (childMasterIds: Array<string>) =>
-    db
+    (tx ?? db)
       .selectDistinct({
         id: parent.id,
         masterId: parent.masterId,
@@ -304,7 +312,11 @@ async function findReleasedAncestorOnMain(
 
     if (!mainItemIds) {
       const { VersionResolver } = await import('../services/VersionResolver')
-      const onMain = await VersionResolver.getReleasedItems(designId)
+      const onMain = await VersionResolver.getReleasedItems(
+        designId,
+        undefined,
+        tx,
+      )
       mainItemIds = new Set(onMain.items.map((row) => row.id))
     }
 
@@ -312,7 +324,11 @@ async function findReleasedAncestorOnMain(
     for (const row of parents) {
       if (!mainItemIds.has(row.id)) continue
       if (
-        await LifecycleService.isReleasedFamilyState(row.itemType, row.state)
+        await LifecycleService.isReleasedFamilyState(
+          row.itemType,
+          row.state,
+          tx,
+        )
       ) {
         return {
           itemId: row.id,

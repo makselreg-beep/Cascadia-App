@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Cascadia PLM LLC
 
-/**
- * `useRelationshipTargets` scope tests.
- *
- * These exist because the scope is the only guard there is. `POST
- * /api/v1/items/:id/relationships` hands its body straight to
- * `ItemService.addRelationship` with no check that a BOM target belongs to the
- * source item's design — so "BOM lines stay within one design", which the
- * dialog states as fact to the user, holds only for as long as this hook never
- * offers anything outside it. A picker that widened its search would produce
- * cross-design BOM structure that nothing downstream would reject.
- *
- * The invariant is therefore about the requests, not the rendering: whatever
- * mode the picker is in, under BOM every item request it makes must name a
- * scope.
- *
- * Run: npm run test -- src/components/items/bom-target-scope.test.tsx
- */
+/** The picker includes accessible cross-Design Parts and prioritizes local results. */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderHook, waitFor } from '@testing-library/react'
@@ -115,7 +99,7 @@ describe('useRelationshipTargets scope', () => {
     }
   })
 
-  it('covers both the design and the library when searching under BOM', async () => {
+  it('covers both the source Design and all accessible Designs when searching under BOM', async () => {
     renderHook(
       () =>
         useRelationshipTargets({
@@ -130,7 +114,7 @@ describe('useRelationshipTargets scope', () => {
     await waitFor(() => {
       const searches = searchUrls().filter((u) => u.includes('q=BRACKET'))
       expect(searches.some((u) => u.includes('designScope=current'))).toBe(true)
-      expect(searches.some((u) => u.includes('designScope=library'))).toBe(true)
+      expect(searches.some((u) => u.includes('designScope=all'))).toBe(true)
     })
   })
 

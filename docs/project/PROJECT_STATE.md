@@ -1,0 +1,110 @@
+# Project state
+
+Last reconciled: 2026-12-11
+
+BOM and Child Part can connect Parts in any readable Design, including
+Library in either direction. Move to Design preserves both edge directions
+and updates explicit Design references for the moved endpoints in the same
+transaction. Group checkout still resolves external Design versions on
+their own branches and skips Library components. The Cross-Design BOM build is live at localhost:3100.
+
+Historical Part membership is resolved from reachable commits in their
+Design. Current lists also check the item's current owner. An explicit
+removal suppresses the legacy fallback. Transactional transfer now supports
+eligible parts with history, branch-neutral and source-main files, and
+outgoing and incoming BOM edges across Design boundaries. Migration 0020 stores original File Version placement
+for historical reads. Migration and repeat execution passed on isolated
+PostgreSQL with two pre-existing vault versions. The authenticated Parts API
+transfer and three refusal or rollback cases passed. The existing cascadia database
+is now on 0020 and app runs the Move to Design build at localhost:3100.
+Browser verification covered the checkout refusal without transferring user
+data. Branch-only drafts and immutable historical content remain outside
+the transfer scope.
+
+The Part card offers Move to Design from main. The service preserves history
+through linked commits on the source and destination main branches. Web behavior is covered
+by focused tests. The original action was deployed and its HTTP 409 refusal
+for PN-000003 was confirmed against the running instance. The current deployment includes the progress indicator and detailed refusal
+messages.
+The transfer passed focused tests on isolated PostgreSQL.
+
+The Parts grid shows linked Design names and live checkout statuses. The
+general grid supports Design name sorting and filtering. Checkout statuses
+are resolved in one server request per visible page and contain no fencing
+generations.
+
+PR 3 has a server-side recursive BOM checkout planner. It preserves BOM
+occurrences and metadata, rejects cycles and inaccessible or deleted items,
+and returns unique non-Library candidates by branch and item master. External
+Designs use their own main branches. The checkout service exposes an internal
+acquisition primitive for caller-owned transactions. It preserves existing
+same-user claims and emits an event only for a new claim. PostgreSQL
+integration validation of rollback remains pending. Working-copy creation
+also accepts a caller-owned transaction, including ECO registration and
+branch history. Thread cache invalidation is deferred until commit for this
+path.
+
+BOM mutations use shared transaction-scoped parent-version locks. The
+server-side assembly checkout now uses the same locks and revalidates its
+plan in a SERIALIZABLE transaction. Existing claims keep their generations.
+`POST /api/v1/items/checkout-assembly` exposes that operation with typed
+success and conflict responses. The Part card offers both checkout modes,
+retains per-item generations, and reports Library exclusions. PostgreSQL
+concurrency validation remains pending.
+
+PR 2 is in local development on `feature/cad-checkin-sync`. The published base
+is `6e60ab09afe832a2b3e9b08d565b422dd13efc9d`. The local checkpoint
+`6e8e39ada08cb816662281b168aad51d07671f7f` was deployed to the existing
+`cascadia` database with migrations 0017–0019 applied and verified.
+The standalone Checkout and Check-in controls for the Part detail toolbar
+are local changes pending deployment.
+The resumed review closed additional paths through file checkout and deletion,
+branch tracking removal, ECO conflict resolution, and batch editing. The
+repeated offline run passed 31 CAD tests and one browser hook test. The
+repository typecheck and scoped ESLint passed. Checkout
+and CAD race tests and full UI workflows await verification.
+System Architecture's three port endpoints forward the checkout generation
+to the item write guard. The System Element detail panel also forwards the
+generation captured when its port dialog opens. The block diagram likewise
+captures generations per element and creates ports for interface connections
+through the fenced port endpoints before linking their IDs. A failed link can
+leave ports behind. The server's separate inline `newPort` path still does
+not forward generations for other callers.
+Manufacturing operation, step and part attachment mutations check checkout
+generations in their writing transactions. Delayed step and attachment edits
+retain the originating session's generation. Output attachment promotion and
+the instruction's design update commit together. PostgreSQL verification is
+pending.
+Scope and verification details are in the development log.
+
+The P0 protective restrictions are recorded in this commit, based on the synchronized
+fork snapshot `178cca8831fc907f3be8ad365b3446af0ddffbec`. CAD Check-in now
+rejects `main`, blocks BOM writes pending shared writer serialization, and
+binds tombstones to an exact branch item and current file version. No migration
+is required for this slice. See the development log for validation.
+
+The project continuity documents and root agent instructions were added in commits through `e79cd68`. PR #1 description now links to the handover entry point.  
+Repository: `makselreg-beep/Cascadia-App`  
+Local working directory reported by owner: `C:\PLM\cascadia-plm3-source`
+
+## Git and verification baseline
+
+- Branch `feature/cad-checkin-sync` tracks the [Abelle fork](https://github.com/makselreg-beep/Cascadia-App). The prior checkpoint is `6e8e39ada08cb816662281b168aad51d07671f7f`. The handover commit is the commit containing this record.
+- Before the handover, `git fetch fork` confirmed remote head `6e60ab09afe832a2b3e9b08d565b422dd13efc9d`, one commit behind the local checkpoint with no divergence. Recheck live refs before publishing further changes.
+- [GitHub PR #1](https://github.com/makselreg-beep/Cascadia-App/pull/1) is the earlier publication context. Verify its current state and base on GitHub before any PR action.
+
+## Verification by environment
+
+| Area                       | Evidence                                                                                                                                                                  | Remaining                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Deployment                 | Four containers healthy, HTTP 200 for home, Parts and health, Drizzle through 0020                                                                                        | See [deployment status](DEPLOYMENT_STATUS.md)                                                |
+| Parts UI                   | Browser confirmed Design links and Available, owned and Library states. Move dialog surfaced live 409 for a checked-out Part. Updated picker JS served with HTTP 200      | Validate foreign owner display and authenticated group checkout on an approved test assembly |
+| Design transfer and BOM    | Isolated PostgreSQL verified transfer with history, File Versions, CAD links and both BOM directions, rollback, cross-Design Child Part creation/edit and cycle rejection | Exercise a representative transfer and historical CAD retrieval on approved test records     |
+| Checkout and Manufacturing | Focused offline suites and relevant typechecks are recorded in the development log                                                                                        | Complete PostgreSQL race/rollback coverage                                                   |
+| CAD Check-in               | Protective and fencing regressions run offline                                                                                                                            | Real CAD workflow and storage failure recovery remain open                                   |
+
+The live stack uses database `cascadia`. No user Part was transferred during the cross-Design BOM rollout or handover validation.
+
+## Local files to preserve
+
+Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.backup` and `docker-compose.override.yml` outside the checkpoint. Local credentials, environment settings and build artifacts stay outside Git.

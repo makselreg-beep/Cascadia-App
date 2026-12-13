@@ -11,12 +11,18 @@ import { isViewableCadFile } from '@cascadia/commons/vault/cad-model-choice'
 import { tagged } from '../../adapter'
 import type { optionApplicabilitySchema } from '@cascadia/commons/types/variants'
 import { requirePermission } from '@/auth/server'
-import { ValidationError } from '@/errors'
+import { NotFoundError, ValidationError } from '@/errors'
 import { getResourceType } from '@/items/item-type-resources'
 import { ItemRelationshipService } from '@/items/services/ItemRelationshipService'
 import { ModelVersionService } from '@/services/ModelVersionService'
 import { apiHandler, created } from '@/api/handler'
-import { requireItemAccess } from '@/auth/access'
+import {
+  requireBranchAccess,
+  requireDesignAccess,
+  requireItemAccess,
+} from '@/auth/access'
+import { CommitService } from '@/services/CommitService'
+import { DesignService } from '@/services/DesignService'
 import { FileService } from '@/vault/services/FileService'
 import { VariantService } from '@/services/VariantService'
 import {
@@ -30,6 +36,31 @@ const adapt = tagged('Items')
 const app = new Hono()
 
 const isViewableCAD = isViewableCadFile
+
+async function fileReadContext(url: URL, userId: string) {
+  const commitId = url.searchParams.get('commitId')
+  const tagId = url.searchParams.get('tagId')
+  if (commitId || tagId) {
+    const tag =
+      !commitId && tagId
+        ? await DesignService.getTag(z.string().uuid().parse(tagId))
+        : null
+    const id = commitId ? z.string().uuid().parse(commitId) : tag?.commitId
+    if (!id) throw new NotFoundError('Tag', tagId ?? '')
+    const commit = await CommitService.getById(id)
+    if (!commit || (tag && tag.designId !== commit.designId)) {
+      throw new NotFoundError('Commit', id)
+    }
+    await requireDesignAccess(userId, commit.designId)
+    return { commitId: id }
+  }
+  const branchId = url.searchParams.get('branchId') || undefined
+  const mainBranchId = url.searchParams.get('mainBranchId') || undefined
+  for (const id of new Set([branchId, mainBranchId])) {
+    if (id) await requireBranchAccess(userId, id)
+  }
+  return { branchId, mainBranchId }
+}
 
 function makeCodeFromUrl(url: URL): string | undefined {
   const raw = url.searchParams.get('makeCode')
@@ -96,13 +127,12 @@ app.get(
       const { itemId } = params
 
       const url = new URL(request.url)
-      const branchId = url.searchParams.get('branchId') || undefined
-      const mainBranchId = url.searchParams.get('mainBranchId') || undefined
+      const placement = await fileReadContext(url, user.id)
       const makeCode = makeCodeFromUrl(url)
       const selections = makeCode
         ? await VariantService.selectionsForMake(itemId, makeCode)
         : undefined
-      const context = { branchId, mainBranchId, selections }
+      const context = { ...placement, selections }
 
       // 1. Fetch direct files from this item
       const directFiles = await FileService.listItemFilesAtContext(
@@ -278,8 +308,7 @@ app.get(
 
         // Parse query parameters for version context
         const url = new URL(request.url)
-        const branchId = url.searchParams.get('branchId') || undefined
-        const mainBranchId = url.searchParams.get('mainBranchId') || undefined
+        const placement = await fileReadContext(url, user.id)
         const makeCode = makeCodeFromUrl(url)
         const selections = makeCode
           ? await VariantService.selectionsForMake(itemId, makeCode)
@@ -288,7 +317,7 @@ app.get(
         // Use version-context-aware file listing if context provided
         const files = await FileService.listItemFilesAtContext(
           itemId,
-          { branchId, mainBranchId, selections },
+          { ...placement, selections },
           false,
         )
 

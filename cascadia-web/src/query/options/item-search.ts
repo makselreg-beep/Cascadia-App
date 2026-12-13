@@ -20,7 +20,7 @@ export interface ItemSearchParams {
    * design (or a library) also owns, so the pickers that build it
    * scope the search rather than filter a global list.
    */
-  designScope?: 'current' | 'library'
+  designScope?: 'current' | 'library' | 'all'
   /**
    * Mirrors the endpoint's `contextDesignId`: the design `'current'` filters
    * on, and the one results are marked `isExternal` against. Worth sending

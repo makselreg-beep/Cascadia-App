@@ -8,6 +8,7 @@ import {
 } from '@cascadia/commons/auth/permissions'
 import { db } from '../db'
 import { roles, userRoles } from '../db/schema/users'
+import type { TransactionClient } from '../db'
 import type {
   PermissionAction,
   ResourceType,
@@ -32,11 +33,12 @@ export class PermissionService {
     userId: string,
     action: PermissionAction,
     resource: ResourceType,
+    tx?: TransactionClient,
   ): Promise<boolean> {
     const cacheKey = `${userId}:${resource}:${action}`
 
     // Check cache
-    if (this.cache.has(cacheKey)) {
+    if (!tx && this.cache.has(cacheKey)) {
       const timestamp = this.cacheTimestamps.get(cacheKey)
       if (timestamp && Date.now() - timestamp < this.CACHE_TTL) {
         return this.cache.get(cacheKey)!
@@ -45,7 +47,7 @@ export class PermissionService {
 
     try {
       // Get user's roles and their permissions
-      const userRoleRecords = await db
+      const userRoleRecords = await (tx ?? db)
         .select({
           role: roles,
         })
@@ -55,7 +57,7 @@ export class PermissionService {
 
       if (userRoleRecords.length === 0) {
         // No roles assigned - deny access
-        this.setCache(cacheKey, false)
+        if (!tx) this.setCache(cacheKey, false)
         return false
       }
 
@@ -67,15 +69,16 @@ export class PermissionService {
           rolePermissions &&
           hasPermission(rolePermissions, resource, action)
         ) {
-          this.setCache(cacheKey, true)
+          if (!tx) this.setCache(cacheKey, true)
           return true
         }
       }
 
       // No role grants the permission
-      this.setCache(cacheKey, false)
+      if (!tx) this.setCache(cacheKey, false)
       return false
     } catch (error) {
+      if (tx) throw error
       authLogger.error(
         { err: error, userId, resource, action },
         'Error checking permissions',

@@ -99,7 +99,11 @@ interface TestPlanDetailProps {
   testPlan?: TestPlan
   designs?: Array<Design>
   defaultDesignId?: string
-  onSave: (testPlan: TestPlan, branchId?: string) => Promise<void>
+  onSave: (
+    testPlan: TestPlan,
+    branchId?: string,
+    checkoutGeneration?: string,
+  ) => Promise<void>
   onDelete?: () => Promise<void>
   onCancel: () => void
   isSubmitting?: boolean
@@ -223,7 +227,7 @@ export function TestPlanDetail({
     }
     // Acquire the edit lock (checkout) before entering edit mode — the
     // server rejects saves without it, and other users see the lock.
-    if (!isCreateMode && editLock.canLock && !editLock.heldByMe) {
+    if (!isCreateMode && editLock.canLock) {
       try {
         await editLock.acquire()
       } catch (error) {
@@ -262,7 +266,7 @@ export function TestPlanDetail({
       : context.type === 'branch'
         ? context.branchId
         : undefined
-    await onSave(testPlan, branchId)
+    await onSave(testPlan, branchId, editLock.getGeneration())
     if (!isCreateMode) {
       // Leaving edit mode releases the lock (changes are kept)
       if (editLock.heldByMe) {

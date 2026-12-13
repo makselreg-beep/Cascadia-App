@@ -9,6 +9,7 @@ import {
   makeCodeSchema,
   optionConditionKey,
 } from '@cascadia/commons/types/variants'
+import { lockBomParents } from '@cascadia/api/services/bom-lock'
 import type { UpstreamChangeItem } from '@/db/schema/upstream-changes'
 import type { DesignConfiguration } from '@/db/schema/designs'
 import { db } from '@/db'
@@ -865,6 +866,13 @@ export class MbomService {
 
     const sourceRelationships = candidateRelationships.filter((rel) =>
       selectedRelationshipIds.has(rel.id),
+    )
+    await lockBomParents(
+      tx,
+      sourceRelationships.flatMap(({ sourceId }) => {
+        const usageId = itemIdMap.get(sourceId)
+        return usageId ? [usageId] : []
+      }),
     )
 
     // Track which relationships we've already copied (by masterId pair) to avoid duplicates

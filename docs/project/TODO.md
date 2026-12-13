@@ -16,3 +16,5 @@ Checkout generations, the group checkout implementation, the Parts UI, transacti
 2026-12-13 — Read-only Bridge import planning implemented from 85528e1. Complete interactive acceptance with the selected Design. Before any write workflow define persistent CAD document/embodiment-to-Part identity and confirmation semantics.
 
 2026-12-13 — v0.2.1 implements per-Part Design choices and scoped batch version lookup on c45e301. Complete authenticated acceptance on existing engineering data. Deploy the read-only API through the normal rollout before relying on full historical coverage.
+
+2026-12-13 — v0.2.2 supports shared Vault documents and version-scoped Part embodiment bindings. Next: approved migration/rollout, coordinated editing, and confirmed server-side validation of KOMPAS embodiment catalogues before enabling an import writer.

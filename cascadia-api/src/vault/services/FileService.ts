@@ -48,6 +48,7 @@ import {
   items,
   parts,
   users,
+  cadPartEmbodiments,
   vaultFileHistory,
   vaultFiles,
   vaultFileTransferPlacements,
@@ -79,6 +80,8 @@ import type {
 import type { SQL } from 'drizzle-orm'
 import type { TransactionClient } from '../../db'
 import type { FileUploadMetadata, VaultStorage } from '../storage'
+import { requireFileAccess } from '@/auth/access'
+import { requireItemFileMutation } from '@/vault/file-mutation-policy'
 import type { AccessScope } from '@/db/filters'
 import type {
   FileRecord,
@@ -244,6 +247,12 @@ const MAX_FILE_CHECKOUT_HOURS = parseInt(
   process.env.MAX_FILE_CHECKOUT_HOURS || '24',
   10,
 )
+
+class BoundCadDocumentError extends ConflictError {
+  constructor() {
+    super('Shared or pinned CAD content requires coordinated document editing')
+  }
+}
 
 export class FileService {
   /**
@@ -1484,8 +1493,12 @@ export class FileService {
 
     // Promotion in place - the files already hang off the target.
     if (sourceItemId === targetItemId) return 0
+    if (!tx)
+      return db.transaction((client) =>
+        this.copyFilesToItem({ ...args, tx: client }),
+      )
 
-    const client = tx ?? db
+    const client = tx
 
     const sourceFiles = await client
       .select()
@@ -1498,6 +1511,17 @@ export class FileService {
         ),
       )
 
+    const sourceBindings = await client
+      .select()
+      .from(cadPartEmbodiments)
+      .where(eq(cadPartEmbodiments.partId, sourceItemId))
+    if (sourceBindings.length)
+      await client
+        .insert(cadPartEmbodiments)
+        .values(
+          sourceBindings.map((link) => ({ ...link, partId: targetItemId })),
+        )
+        .onConflictDoNothing()
     if (sourceFiles.length === 0) return 0
 
     // Ids are minted up front so a CAD file's generated thumbnail can be
@@ -1510,6 +1534,7 @@ export class FileService {
     await client.insert(vaultFiles).values(
       sourceFiles.map((file) => ({
         id: newIds.get(file.id)!,
+        documentRootId: file.documentRootId ?? file.id,
         itemId: targetItemId,
         branchId,
         fileName: file.fileName,
@@ -1576,6 +1601,7 @@ export class FileService {
 
     // Soft delete, with its fact in the same transaction.
     await db.transaction(async (tx) => {
+      await this.guardDocumentEdit(tx, fileId, true)
       const deleted = (
         await tx
           .update(vaultFiles)
@@ -1680,6 +1706,7 @@ export class FileService {
     },
     userId: string,
   ) {
+    await this.guardDocumentEdit(tx, expected.fileId, true)
     const [deleted] = await tx
       .update(vaultFiles)
       .set({ deletedAt: new Date(), deletedBy: userId })
@@ -1925,6 +1952,7 @@ export class FileService {
     fileId: string,
     ...guards: Array<SQL>
   ): Promise<boolean> {
+    await this.guardDocumentEdit(tx, fileId)
     const demoted = await tx
       .update(vaultFiles)
       .set({
@@ -2050,6 +2078,9 @@ export class FileService {
       newFileData && metadata ? generateFileHash(newFileData) : null
 
     if (newFileData && metadata && submittedHash !== file.fileHash) {
+      // Fail before staging bytes. The demotion transaction repeats the guard
+      // under the same document lock to cover a concurrent new binding.
+      await db.transaction((tx) => this.guardDocumentEdit(tx, fileId))
       if (!validateFileSize(newFileData.length)) {
         throw new FileTooLargeError(100 * 1024 * 1024, newFileData.length)
       }
@@ -2152,6 +2183,7 @@ export class FileService {
                 .insert(vaultFiles)
                 .values({
                   id: newFileId,
+                  documentRootId: file.documentRootId ?? file.id,
                   itemId: file.itemId,
                   branchId: file.branchId,
                   fileName: sanitized,
@@ -2193,7 +2225,8 @@ export class FileService {
           )
         })
         .catch(async (error: unknown) => {
-          if (options.guard) await this.discardOrphanedBlob(storagePath)
+          if (options.guard || error instanceof BoundCadDocumentError)
+            await this.discardOrphanedBlob(storagePath)
           throw error
         })
 
@@ -2365,64 +2398,71 @@ export class FileService {
     const storage = await this.getStorage()
     await storage.store(storagePath, data)
 
-    const newRecord = await db.transaction(async (tx) => {
-      // Every precondition read above rides into the WHERE, because a machine
-      // rewrite runs unattended and its read can be arbitrarily stale: the row
-      // must still be the chain head, still undeleted, and still unlocked at
-      // the moment the demote lands.
-      const won = await FileService.demoteLatestVersion(
-        tx,
-        fileId,
-        isNull(vaultFiles.deletedAt),
-        eq(vaultFiles.isCheckedOut, false),
-      )
-      if (!won) return null
+    const newRecord = await db
+      .transaction(async (tx) => {
+        // Every precondition read above rides into the WHERE, because a machine
+        // rewrite runs unattended and its read can be arbitrarily stale: the row
+        // must still be the chain head, still undeleted, and still unlocked at
+        // the moment the demote lands.
+        const won = await FileService.demoteLatestVersion(
+          tx,
+          fileId,
+          isNull(vaultFiles.deletedAt),
+          eq(vaultFiles.isCheckedOut, false),
+        )
+        if (!won) return null
 
-      // This demotes the head of a version chain and inserts its successor,
-      // which is literally the `file.checked_in` contract — and it recorded
-      // nothing. It is the path the superseded-watermark job and the signed
-      // release PDF writer both take, so the artefact an audit or ERP consumer
-      // most needs was the one that never reached the log.
-      return recordFileEvent(
-        tx,
-        FILE_CHECKED_IN,
-        userId,
-        fileId,
-        takeFirst(
-          await tx
-            .insert(vaultFiles)
-            .values({
-              id: newFileId,
-              itemId: file.itemId,
-              branchId: file.branchId,
-              fileName: file.fileName,
-              originalFileName: file.originalFileName,
-              fileSize: data.length,
-              mimeType: file.mimeType,
-              fileHash,
-              storageType: (process.env.VAULT_TYPE as string) || 'local',
-              storagePath,
-              fileVersion: newVersionNumber,
-              isLatestVersion: true,
-              isCheckedOut: false,
-              uploadedBy: userId,
-              // The rewrite replaces bytes, not meaning: the file is the same
-              // document playing the same role, so its category and description
-              // ride across verbatim rather than being re-detected.
-              metadata: {
-                ...(file.metadata as Record<string, unknown> | null),
-                [action]: { at: new Date().toISOString(), ...args.details },
-              },
-              applicability: file.applicability,
-              fileCategory: file.fileCategory,
-              categorySource: file.categorySource,
-              isItemThumbnail: file.isItemThumbnail,
-              thumbnailFileId: file.thumbnailFileId,
-            })
-            .returning(),
-        ),
-      )
-    })
+        // This demotes the head of a version chain and inserts its successor,
+        // which is literally the `file.checked_in` contract — and it recorded
+        // nothing. It is the path the superseded-watermark job and the signed
+        // release PDF writer both take, so the artefact an audit or ERP consumer
+        // most needs was the one that never reached the log.
+        return recordFileEvent(
+          tx,
+          FILE_CHECKED_IN,
+          userId,
+          fileId,
+          takeFirst(
+            await tx
+              .insert(vaultFiles)
+              .values({
+                id: newFileId,
+                documentRootId: file.documentRootId ?? file.id,
+                itemId: file.itemId,
+                branchId: file.branchId,
+                fileName: file.fileName,
+                originalFileName: file.originalFileName,
+                fileSize: data.length,
+                mimeType: file.mimeType,
+                fileHash,
+                storageType: (process.env.VAULT_TYPE as string) || 'local',
+                storagePath,
+                fileVersion: newVersionNumber,
+                isLatestVersion: true,
+                isCheckedOut: false,
+                uploadedBy: userId,
+                // The rewrite replaces bytes, not meaning: the file is the same
+                // document playing the same role, so its category and description
+                // ride across verbatim rather than being re-detected.
+                metadata: {
+                  ...(file.metadata as Record<string, unknown> | null),
+                  [action]: { at: new Date().toISOString(), ...args.details },
+                },
+                applicability: file.applicability,
+                fileCategory: file.fileCategory,
+                categorySource: file.categorySource,
+                isItemThumbnail: file.isItemThumbnail,
+                thumbnailFileId: file.thumbnailFileId,
+              })
+              .returning(),
+          ),
+        )
+      })
+      .catch(async (error: unknown) => {
+        if (error instanceof BoundCadDocumentError)
+          await this.discardOrphanedBlob(storagePath)
+        throw error
+      })
 
     if (!newRecord) {
       await FileService.discardOrphanedBlob(storagePath)
@@ -3181,10 +3221,169 @@ export class FileService {
     return { stream, file }
   }
 
-  static async findByHashes(hashes: string[], scope: AccessScope | null) {
+  /** Serialize binding decisions with content replacement and CAD tombstones. */
+  private static async lockDocument(tx: TransactionClient, versionId: string) {
+    const [version] = await tx
+      .select({ root: vaultFiles.documentRootId, id: vaultFiles.id })
+      .from(vaultFiles)
+      .where(eq(vaultFiles.id, versionId))
+    if (!version) throw new NotFoundError('File version', versionId)
+    const root = version.root ?? version.id
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${root}::text, 0))`,
+    )
+    return root
+  }
+
+  private static async guardDocumentEdit(
+    tx: TransactionClient,
+    versionId: string,
+    deleting = false,
+  ) {
+    const root = await this.lockDocument(tx, versionId)
+    const [pinned] = await tx
+      .select({ id: cadPartEmbodiments.versionId })
+      .from(cadPartEmbodiments)
+      .innerJoin(vaultFiles, eq(vaultFiles.id, cadPartEmbodiments.versionId))
+      .innerJoin(items, eq(items.id, cadPartEmbodiments.partId))
+      .where(
+        and(
+          or(eq(vaultFiles.documentRootId, root), eq(vaultFiles.id, root)),
+          deleting
+            ? undefined
+            : sql`${items.masterId} <> (select owner.master_id from vault_files v join items owner on owner.id=v.item_id where v.id=${versionId})`,
+        ),
+      )
+      .limit(1)
+    if (pinned) throw new BoundCadDocumentError()
+  }
+
+  static async bindEmbodiment(
+    documentId: string,
+    versionId: string,
+    partId: string,
+    embodimentIndex: number,
+    userId: string,
+    request: Request,
+  ) {
+    return db.transaction(async (tx) => {
+      const root = await this.lockDocument(tx, versionId)
+      if (root !== documentId)
+        throw new NotFoundError('CAD document version', versionId)
+      const [version] = await tx
+        .select()
+        .from(vaultFiles)
+        .where(eq(vaultFiles.id, versionId))
+        .for('share')
+      if (!version || version.deletedAt)
+        throw new NotFoundError('File version', versionId)
+      // A concurrent Move to Design cannot change either permission boundary
+      // between the access checks and committing the link.
+      await tx
+        .select({ id: items.id })
+        .from(items)
+        .where(inArray(items.id, [version.itemId, partId]))
+        .orderBy(items.id)
+        .for('share')
+      await requireFileAccess(versionId, userId)
+      const { item } = await requireItemFileMutation(request, partId, userId)
+      if (item.itemType !== 'Part')
+        throw new ValidationError('A CAD embodiment requires a Part')
+      await tx
+        .insert(cadPartEmbodiments)
+        .values({ versionId, partId, embodimentIndex, createdBy: userId })
+        .onConflictDoNothing()
+      const [link] = await tx
+        .select()
+        .from(cadPartEmbodiments)
+        .where(
+          and(
+            eq(cadPartEmbodiments.versionId, versionId),
+            eq(cadPartEmbodiments.partId, partId),
+          ),
+        )
+      if (link?.embodimentIndex !== embodimentIndex)
+        throw new ConflictError(
+          'This Part already has a different embodiment on the file version',
+        )
+      return link
+    })
+  }
+
+  private static async visibleBindings(
+    versionIds: string[],
+    scope: AccessScope | null,
+  ) {
+    if (!versionIds.length) return []
     return db
       .select({
+        versionId: cadPartEmbodiments.versionId,
+        embodimentIndex: cadPartEmbodiments.embodimentIndex,
+        itemId: items.id,
+        itemNumber: items.itemNumber,
+        name: items.name,
+        currentItem: items.isCurrent,
+        designId: items.designId,
+        designName: designs.name,
+      })
+      .from(cadPartEmbodiments)
+      .innerJoin(items, eq(items.id, cadPartEmbodiments.partId))
+      .leftJoin(designs, eq(designs.id, items.designId))
+      .where(
+        and(
+          inArray(cadPartEmbodiments.versionId, versionIds),
+          notDeleted(),
+          accessScopeCondition(scope) ?? undefined,
+        ),
+      )
+  }
+
+  static async cadDocument(documentId: string, scope: AccessScope | null) {
+    const versions = await db
+      .select({
         versionId: vaultFiles.id,
+        fileVersion: vaultFiles.fileVersion,
+        isLatestVersion: vaultFiles.isLatestVersion,
+        originalFileName: vaultFiles.originalFileName,
+        fileHash: vaultFiles.fileHash,
+        fileSize: vaultFiles.fileSize,
+        itemId: items.id,
+        designId: items.designId,
+        branchId: vaultFiles.branchId,
+      })
+      .from(vaultFiles)
+      .innerJoin(items, eq(items.id, vaultFiles.itemId))
+      .where(
+        and(
+          or(
+            eq(vaultFiles.documentRootId, documentId),
+            and(
+              isNull(vaultFiles.documentRootId),
+              eq(vaultFiles.id, documentId),
+            ),
+          ),
+          isNull(vaultFiles.deletedAt),
+          notDeleted(),
+          accessScopeCondition(scope) ?? undefined,
+        ),
+      )
+      .orderBy(vaultFiles.fileVersion, vaultFiles.id)
+    if (!versions.length) throw new NotFoundError('CAD document', documentId)
+    return {
+      documentId,
+      versions,
+      bindings: await this.visibleBindings(
+        versions.map((v) => v.versionId),
+        scope,
+      ),
+    }
+  }
+
+  static async findByHashes(hashes: string[], scope: AccessScope | null) {
+    const matches = await db
+      .select({
+        versionId: vaultFiles.id,
+        documentId: sql<string>`coalesce(${vaultFiles.documentRootId}, ${vaultFiles.id})`,
         fileName: vaultFiles.fileName,
         originalFileName: vaultFiles.originalFileName,
         fileHash: vaultFiles.fileHash,
@@ -3211,6 +3410,20 @@ export class FileService {
           inArray(sql<string>`lower(${vaultFiles.fileHash})`, hashes),
         ),
       )
+    const bindings = await this.visibleBindings(
+      matches.map((m) => m.versionId),
+      scope,
+    )
+    const byVersion = new Map<string, typeof bindings>()
+    for (const binding of bindings) {
+      const list = byVersion.get(binding.versionId) ?? []
+      list.push(binding)
+      byVersion.set(binding.versionId, list)
+    }
+    return matches.map((m) => ({
+      ...m,
+      bindings: byVersion.get(m.versionId) ?? [],
+    }))
   }
 
   /**

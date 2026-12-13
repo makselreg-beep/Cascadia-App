@@ -116,3 +116,5 @@ Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.
 2026-12-13 — Bridge follow-up on f8fff75 handles production Secure session cookies on loopback and distinguishes login rejection from catalog 401. Built and fixture-verified on Windows; user login pending.
 
 2026-12-13 — Local codex/abelle-cad-bridge-v01 v0.2.1 work from c45e301, no PR. Per-embodiment Design assignments and explicit version decisions implemented. Live CAD read and fixture-backed GUI/JSON checks passed. Scoped Vault hash search implemented in source and OpenAPI; no production rollout or migration. Production authenticated comparison pending.
+
+2026-12-13 — Local codex/abelle-cad-bridge-v01 v0.2.2 from bdf4cdc, no PR. Shared-document API, migration 0021 and Bridge planning implemented. Isolated PostgreSQL acceptance, production build, client build and packaged app health/OpenAPI passed. Local app/worker images bridge-022 prepared; working database not migrated. [Rollout](CAD_BRIDGE_022_UPGRADE.md).

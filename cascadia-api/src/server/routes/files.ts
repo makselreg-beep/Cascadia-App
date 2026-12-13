@@ -360,6 +360,75 @@ app.post(
 // Parameterized routes with :fileId
 // =============================================
 
+const documentPath = z.object({ documentId: z.string().uuid() })
+const embodimentBody = z.object({
+  versionId: z.string().uuid(),
+  partId: z.string().uuid(),
+  embodimentIndex: z.number().int().min(0).max(2147483647),
+})
+const bindingSchema = z.object({
+  versionId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  embodimentIndex: z.number().int(),
+  itemNumber: z.string(),
+  name: z.string().nullable(),
+  currentItem: z.boolean().nullable(),
+  designId: z.string().uuid().nullable(),
+  designName: z.string().nullable(),
+})
+
+app.get(
+  '/cad-documents/:documentId',
+  adapt(
+    apiHandler<{ documentId: string }>(
+      {
+        permission: ['documents', 'read'],
+        openapi: {
+          summary:
+            'Read accessible Vault versions and Part embodiments of one CAD document',
+          request: { params: documentPath },
+        },
+      },
+      async ({ params, user }) => {
+        const { documentId } = documentPath.parse(params)
+        return FileService.cadDocument(
+          documentId,
+          await AccessControlService.getAccessScope(user.id),
+        )
+      },
+    ),
+  ),
+)
+
+app.post(
+  '/cad-documents/:documentId/bindings',
+  adapt(
+    apiHandler<{ documentId: string }, z.infer<typeof embodimentBody>>(
+      {
+        permission: ['documents', 'read'],
+        body: embodimentBody,
+        openapi: {
+          summary: 'Pin an editable Part to an embodiment of a Vault version',
+          request: { params: documentPath, body: { schema: embodimentBody } },
+        },
+      },
+      async ({ params, user, body, request }) => {
+        const { documentId } = documentPath.parse(params)
+        return {
+          binding: await FileService.bindEmbodiment(
+            documentId,
+            body.versionId,
+            body.partId,
+            body.embodimentIndex,
+            user.id,
+            request,
+          ),
+        }
+      },
+    ),
+  ),
+)
+
 const hashSearchBody = z.object({
   hashes: z
     .array(z.string().regex(/^[0-9a-f]{64}$/i))
@@ -382,6 +451,8 @@ app.post(
               schema: z.object({
                 matches: z.array(
                   z.object({
+                    documentId: z.string().uuid(),
+                    bindings: z.array(bindingSchema),
                     versionId: z.string().uuid(),
                     fileName: z.string(),
                     originalFileName: z.string(),

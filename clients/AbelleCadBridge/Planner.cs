@@ -9,7 +9,7 @@ internal sealed class Proposal
     public string Key, Marking, Name, Type, Embodiment, File, Action, Status, Reason;
     public List<Map> Candidates = new List<Map>();
     public List<Map> Matches = new List<Map>();
-    public string TargetDesign, ConfirmedPart, ConfirmedVersion, DocumentKey, Hash, BaseReason;
+    public string TargetDesign, ConfirmedPart, ConfirmedVersion, ConfirmedDocument, DocumentKey, Hash, BaseReason;
     public bool ExplicitNew;
     public string[] Positions;
 }

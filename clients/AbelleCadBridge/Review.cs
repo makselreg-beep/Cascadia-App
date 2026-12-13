@@ -12,7 +12,7 @@ internal sealed partial class Bridge
     readonly DataGridViewComboBoxColumn designColumn=new DataGridViewComboBoxColumn{Name="Design",HeaderText="Design",DisplayStyle=DataGridViewComboBoxDisplayStyle.DropDownButton};
     bool rendering, descending;
     sealed class Pick {
-        public string Id,Design,Version,Label;
+        public string Id,Design,Version,Document,Label;
         public override string ToString(){return Label;}
     }
     IEnumerable<Proposal> Proposals {get{return (List<Proposal>)plan["parts"];}}
@@ -56,7 +56,7 @@ internal sealed partial class Bridge
             var pick=candidate.SelectedItem as Pick;
             var part=grid.CurrentRow==null?null:grid.CurrentRow.Tag as Proposal;
             if(part==null || pick==null)return;
-            part.ConfirmedPart=pick.Id;part.ConfirmedVersion=pick.Version;
+            part.ConfirmedPart=pick.Id;part.ConfirmedVersion=pick.Version;part.ConfirmedDocument=pick.Document;
             if(pick.Id!="")part.TargetDesign=pick.Design;
             part.ExplicitNew=pick.Id=="";
             RenderRows();
@@ -66,10 +66,21 @@ internal sealed partial class Bridge
         yield return new Pick{Id="",Label="Новый Part"};
         foreach(var c in p.Candidates)yield return new Pick{Id=c.S("itemId"),Design=c.S("designId"),
             Label=c.S("itemNumber")+" • "+DesignName(c.S("designId"))+" • только Part"};
-        foreach(var m in p.Matches.Where(x=>x.S("itemType")=="Part" && Equals(x["currentItem"],true)))
-            yield return new Pick{Id=m.S("itemId"),Design=m.S("designId"),Version=m.S("versionId"),
-                Label=m.S("itemNumber")+" • "+m.S("designName")+" • v"+m.S("fileVersion")+
-                    (Equals(m["isLatestVersion"],true)?" (актуальная)":" (историческая)")+" • "+m.S("versionId")};
+        foreach(var m in p.Matches){
+            var version=m.S("versionId");
+            var document=m.S("documentId");
+            var label=" • v"+m.S("fileVersion")+(Equals(m["isLatestVersion"],true)?" (актуальная)":" (историческая)")+" • "+version;
+            if(document.Length>0){
+                yield return new Pick{Id="",Version=version,Document=document,Label="Новый Part с этим CAD-документом"+label};
+                foreach(var b in m.Rows("bindings").Where(x=>x.S("embodimentIndex")==p.Embodiment && Equals(x["currentItem"],true)))
+                    if(designs.Items.Cast<Choice>().Any(x=>x.Design.S("id")==b.S("designId")))
+                        yield return new Pick{Id=b.S("itemId"),Design=b.S("designId"),Version=version,Document=document,
+                            Label=b.S("itemNumber")+" • "+b.S("designName")+" • исп. "+p.Embodiment+label};
+            }else if(m.S("itemType")=="Part" && Equals(m["currentItem"],true)){
+                yield return new Pick{Id=m.S("itemId"),Design=m.S("designId"),Version=version,
+                    Label=m.S("itemNumber")+" • "+m.S("designName")+label+" (сервер без связей исполнений)"};
+            }
+        }
     }
     void ShowChoices(){
         candidate.Items.Clear(); detail.Clear();
@@ -90,8 +101,8 @@ internal sealed partial class Bridge
             if(!old.TryGetValue(p.Key,out last))continue;
             if(available.Any(d=>d.S("id")==last.TargetDesign))p.TargetDesign=last.TargetDesign;
             p.ExplicitNew=last.ExplicitNew;
-            var choice=Picks(p).FirstOrDefault(x=>x.Id==last.ConfirmedPart && x.Version==last.ConfirmedVersion && x.Id!="");
-            if(choice!=null){p.TargetDesign=choice.Design;p.ConfirmedPart=choice.Id;p.ConfirmedVersion=choice.Version;}
+            var choice=Picks(p).FirstOrDefault(x=>x.Id==last.ConfirmedPart && x.Version==last.ConfirmedVersion && x.Document==last.ConfirmedDocument && (x.Id!="" || x.Document!=null));
+            if(choice!=null){if(choice.Id!="")p.TargetDesign=choice.Design;p.ConfirmedPart=choice.Id;p.ConfirmedVersion=choice.Version;p.ConfirmedDocument=choice.Document;}
         }
     }
     void RefreshReview(){
@@ -119,12 +130,12 @@ internal sealed partial class Bridge
             foreach(var p in descending?parts.OrderByDescending(x=>DesignName(x.TargetDesign)):parts.OrderBy(x=>DesignName(x.TargetDesign))){
                 bool existing=!String.IsNullOrEmpty(p.ConfirmedPart), hit=p.Matches.Count>0;
                 string issue="";
-                if(!existing && !p.ExplicitNew && (p.Candidates.Count>0 || hit))issue="Подтвердите Part или выберите новый";
-                else if(hit && String.IsNullOrEmpty(p.ConfirmedVersion))issue="Совместное использование документа требует поддержки сервера или выбора существующей версии";
+                if(!existing && !p.ExplicitNew && (p.Candidates.Count>0 || hit))issue=p.Matches.Any(x=>x.ContainsKey("bindings") && x.Rows("bindings").Any()) ? "Проверьте соответствие версии и исполнения" : "Подтвердите Part или выберите новый";
+                else if(hit && String.IsNullOrEmpty(p.ConfirmedVersion))issue=p.Matches.Any(x=>x.S("documentId")!="") ? "Выберите документ и версию для исполнения" : "Требуется сервер с поддержкой общих документов";
                 if(issue!="")conflicts.Add(new {key=p.Key,reason=issue});
                 p.Reason=String.Join("; ",new[]{p.BaseReason,issue}.Where(x=>!String.IsNullOrEmpty(x)));
                 p.Action=p.BaseReason!=""?"Разрешить конфликт":hit && p.ExplicitNew?"Новый Part с существующим документом":issue!=""?"Разрешить конфликт":
-                    existing?(hit?"Использовать Part и файл":"Использовать Part, загрузить файл"):"Создать Part и загрузить файл";
+                    existing?(hit?"Использовать Part и файл":"Использовать Part, загрузить файл"):"Создать Part и новый CAD-документ";
                 p.Status=existing?"Подтверждено пользователем":p.ExplicitNew?"Выбран новый Part":"Предложение";
                 if(filter!=null && filter.Id!="" && p.TargetDesign!=filter.Id)continue;
                 if(kindFilter.SelectedIndex==1 && existing || kindFilter.SelectedIndex==2 && !hit || kindFilter.SelectedIndex==3 && p.Reason=="")continue;

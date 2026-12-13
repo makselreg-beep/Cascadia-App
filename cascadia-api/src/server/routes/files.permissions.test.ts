@@ -53,6 +53,7 @@ import {
   insertTestUser,
   insertTestUserWithRole,
 } from '@/__tests__/fixtures/users'
+import { FileService } from '@/vault/services/FileService'
 import { ItemService } from '@/items/services/ItemService'
 import { DesignService } from '@/services/DesignService'
 import { ProgramService } from '@/services/ProgramService'
@@ -256,6 +257,122 @@ describe('file vault routes — program isolation', () => {
 
   // One row per shape the vault exposes: metadata, binary, history, mutation,
   // markup, admin override. `foreignFileId` is real — these are not 404s.
+  it('shares one version history across two Designs with explicit version embodiments', async () => {
+    const [old] = await testDb.db
+      .select()
+      .from(vaultFiles)
+      .where(eq(vaultFiles.id, ownFileId))
+    if (!old) throw new Error('Missing fixture')
+    const second = await programWithFile(member, 'C')
+    const [target] = await testDb.db
+      .select()
+      .from(vaultFiles)
+      .where(eq(vaultFiles.id, second.fileId))
+    if (!target) throw new Error('Missing target Part')
+    const firstHash = 'a'.repeat(64),
+      secondHash = 'b'.repeat(64)
+    await testDb.db
+      .update(vaultFiles)
+      .set({ fileHash: firstHash, isLatestVersion: false })
+      .where(eq(vaultFiles.id, old.id))
+    const versionId = randomUUID()
+    await testDb.db
+      .insert(vaultFiles)
+      .values({
+        ...old,
+        id: versionId,
+        documentRootId: old.id,
+        fileHash: secondHash,
+        fileVersion: 2,
+        fileName: 'renamed.a3d',
+      })
+    const path = '/api/v1/files/cad-documents/' + old.id
+    for (const [partId, embodimentIndex] of [
+      [old.itemId, 0],
+      [target.itemId, 1],
+    ] as const) {
+      const response = await request(member, path + '/bindings', 'POST', {
+        partId,
+        embodimentIndex,
+        versionId,
+      })
+      expect(await response.clone().text(), String(response.status)).toContain(
+        '"binding"',
+      )
+      expect(response.status).toBe(200)
+    }
+    const conflict = await request(member, path + '/bindings', 'POST', {
+      partId: target.itemId,
+      embodimentIndex: 2,
+      versionId,
+    })
+    expect(conflict.status).toBe(409)
+    const detail = await (await request(member, path)).json()
+    expect(
+      detail.data.versions.map((v: { versionId: string }) => v.versionId),
+    ).toEqual([old.id, versionId])
+    expect(detail.data.bindings).toHaveLength(2)
+    const search = '/api/v1/files/search-by-sha256',
+      body = { hashes: [firstHash.toUpperCase(), secondHash] }
+    const found = await (await request(member, search, 'POST', body)).json()
+    expect(found.data.matches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          versionId: old.id,
+          isLatestVersion: false,
+          documentId: old.id,
+          bindings: [],
+        }),
+        expect.objectContaining({
+          versionId,
+          isLatestVersion: true,
+          documentId: old.id,
+          bindings: expect.arrayContaining([
+            expect.objectContaining({
+              designId: second.designId,
+              embodimentIndex: 1,
+            }),
+            expect.objectContaining({
+              designId: ownDesignId,
+              embodimentIndex: 0,
+            }),
+          ]),
+        }),
+      ]),
+    )
+    expect(
+      (await (await request(outsider, search, 'POST', body)).json()).data
+        .matches,
+    ).toEqual([])
+    expect((await request(outsider, path)).status).toBe(404)
+    expect(
+      (
+        await app.request(search, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      ).status,
+    ).toBe(401)
+    expect(
+      (await request(member, '/api/v1/files/' + versionId, 'DELETE')).status,
+    ).toBe(409)
+    const held = await FileService.checkOutFile(versionId, member.id)
+    await expect(
+      FileService.checkInFile(
+        versionId,
+        member.id,
+        Buffer.from('changed'),
+        {
+          originalFileName: 'renamed.a3d',
+          mimeType: 'application/octet-stream',
+          size: 7,
+        },
+        { generation: held.checkoutGeneration! },
+      ),
+    ).rejects.toThrow(/coordinated document editing/)
+  })
+
   const denied: Array<[string, string, string, object?]> = [
     ['metadata', 'GET', '/metadata'],
     ['thumbnail', 'GET', '/thumbnail'],

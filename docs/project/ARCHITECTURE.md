@@ -103,3 +103,5 @@ Both BOM and Child Part can span Designs. `DesignTransferService` serves `POST /
 The transfer retains BOM and CAD link identities. Migration 0020 adds historical File Version placements so original and destination contexts can open the same File Version IDs without copying physical files. Access, main protection, concurrent changes, active checkout or CAD work, unsupported working copies or dependencies, and cross-Program transfers can cause refusal.
 
 The Part card exposes individual and assembly Checkout, Check-in and Move to Design. The Parts table displays the owning Design and server-provided batch checkout status without exposing fencing tokens.
+
+Vault document identity, version-scoped Part embodiments and the write guard are described in [Shared CAD documents](CAD_BRIDGE_022_UPGRADE.md).

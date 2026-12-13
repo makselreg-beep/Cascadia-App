@@ -27,6 +27,7 @@ export const vaultFiles = pgTable(
   'vault_files',
   {
     id: uuid('id').primaryKey().defaultRandom(),
+    documentRootId: uuid('document_root_id'),
     itemId: uuid('item_id')
       .notNull()
       .references(() => items.id, { onDelete: 'cascade' }),
@@ -118,6 +119,7 @@ export const vaultFiles = pgTable(
     deletedBy: uuid('deleted_by').references(() => users.id),
   },
   (table) => [
+    index('idx_vault_document_root').on(table.documentRootId),
     index('idx_vault_files_item_id').on(table.itemId),
     index('idx_vault_files_branch_id').on(table.branchId),
     index('idx_vault_files_hash').on(table.fileHash),
@@ -470,4 +472,28 @@ export const cadModelNodeLinksRelations = relations(
       references: [users.id],
     }),
   }),
+)
+
+/** A binding is an engineering decision about a Part version and immutable file version. */
+export const cadPartEmbodiments = pgTable(
+  'cad_part_embodiments',
+  {
+    versionId: uuid('version_id')
+      .notNull()
+      .references(() => vaultFiles.id),
+    partId: uuid('part_id')
+      .notNull()
+      .references(() => items.id),
+    embodimentIndex: integer('embodiment_index').notNull(),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.versionId, t.partId] }),
+    index('idx_cad_embodiment_part').on(t.partId),
+  ],
 )

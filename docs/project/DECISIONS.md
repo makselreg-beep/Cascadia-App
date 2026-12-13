@@ -63,3 +63,7 @@ BOM and Child Part may connect Parts across Design boundaries in either directio
 ## D-015 — Design transfer preserves identity and historical context
 
 Source and destination membership changes are recorded in paired commits. Current lists follow the new owner. Historical views follow commit membership. Placement rows preserve access to File Versions from the original context, while the destination sees the same File Versions and physical bytes. Unsupported dependencies or active work cause atomic refusal.
+
+## Shared CAD document identity (2026-12-13)
+
+Use the root Vault version UUID as document identity, propagate it explicitly, and pin each Part version to an exact Vault version and embodiment index. A shared document requires coordinated editing before content replacement can be enabled. See [model and API](CAD_BRIDGE_022_UPGRADE.md).

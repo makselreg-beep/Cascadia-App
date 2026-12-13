@@ -321,6 +321,45 @@ const PROGRAM_B = id(121)
 
 const SCENARIOS = [
   {
+    tag: '0021_shared_cad_documents',
+    name: 'legacy Vault lineage follows explicit check-in events only',
+    async seed(sql) {
+      await exec(
+        sql,
+        `
+        ${USERS}
+        insert into items (id,master_id,item_number,revision,item_type,state,created_by,modified_by)
+        values ('${id(800)}','${id(801)}','FIX-CAD','A','Part','Draft','${U1}','${U1}');
+        insert into vault_files (id,item_id,file_name,original_file_name,file_size,file_hash,mime_type,storage_path,uploaded_by,file_version)
+        values ${[802, 803, 804].map((n, i) => `('${id(n)}','${id(800)}','same','same',1,'same','application/octet-stream','p/${n}','${U1}',${i + 1})`).join(',')};
+        insert into domain_events(type,payload) values ('file.checked_in','{"fileId":"${id(803)}","previousFileId":"${id(802)}"}');
+      `,
+      )
+    },
+    async assert(sql) {
+      expectEqual(
+        (
+          await one(
+            sql,
+            `select document_root_id as root from vault_files where id='${id(803)}'`,
+          )
+        ).root,
+        id(802),
+        'recorded predecessor',
+      )
+      expectEqual(
+        (
+          await one(
+            sql,
+            `select document_root_id as root from vault_files where id='${id(804)}'`,
+          )
+        ).root,
+        null,
+        'unproven lineage stays separate',
+      )
+    },
+  },
+  {
     tag: DOMAIN_EVENTS_TAG(),
     name: 'the jobs dedupe index is created over a populated jobs table, and every existing row survives it',
     async seed(sql) {

@@ -60,6 +60,7 @@ export interface CadMetadata {
 }
 
 export interface FileRecord {
+  documentRootId?: string | null
   id: string
   itemId: string
   branchId: string | null

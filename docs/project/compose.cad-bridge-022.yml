@@ -1,0 +1,5 @@
+services:
+  app:
+    image: cascadia-plm3-app:bridge-022
+  jobs-worker:
+    image: cascadia-plm3-jobs-worker:bridge-022

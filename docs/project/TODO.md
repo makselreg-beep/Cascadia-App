@@ -30,3 +30,5 @@ Checkout generations, the group checkout implementation, the Parts UI, transacti
 2026-12-14 — Step 5.4 completed on the isolated fixture. Production use requires a separately authorized API update. WinForms confirmation/progress and protected working-copy scenarios remain outside this acceptance run.
 
 2026-12-14 — Mixed reuse (5.5) accepted through the compiled client operations on bridge055. Manual WinForms selection/summary and a live historical-version selection remain outside this fixture.
+
+2026-12-14 — Recovery and ambiguous-upload blocking checked on an isolated Vault. Manual UI acceptance and administrative reconciliation of ambiguous writes remain separate from the automated fixture.

@@ -32,13 +32,13 @@ internal static class VaultImport
             !String.Equals(version.S("fileHash"),receipt.S("sha256"),StringComparison.OrdinalIgnoreCase) ||
             !String.Equals(version.S("fileHash"),doc.S("FileSha256"),StringComparison.OrdinalIgnoreCase) ||
             Convert.ToInt64(version["fileSize"])!=Convert.ToInt64(doc["FileLengthBytes"]))
-            throw new IOException("Журнал, план и версия Vault расходятся: "+doc.S("FileName"));
+            throw new InvalidDataException("Журнал, план и версия Vault расходятся: "+doc.S("FileName"));
     }
 
     internal static string Run(Cascadia api,List<Map> documents,List<Proposal> parts,Dictionary<string,Proposal> owners,IProgress<string> progress) {
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
-            var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            var journal=api.Import.Read(api);
             Reuse.Check(api,parts,journal,path);
             var queue=new List<Map>();
             var ids=new Dictionary<string,string>();
@@ -76,6 +76,7 @@ internal static class VaultImport
             int completed=0;
             foreach(var doc in queue){
                 string key=doc.S("DocumentKey");
+                api.Import.ActiveKey="vault:"+key;
                 var receipt=new Map{{"documentKey",key},{"sha256",doc["FileSha256"]},{"ownerId",ids[key]},
                     {"ownerKey",owners[key].Key},{"state","pending"}};
                 try {
@@ -98,7 +99,10 @@ internal static class VaultImport
                         receipt["bytes"]=source.Length;
                         PartImport.Save(path,journal);
                         sent+=source.Length; completed++;
+                        progress.Report(String.Format("Сохранено в журнале: {0}/{1} • {2:N0} байт",completed,queue.Count,sent));
                     }
+                } catch(Cascadia.AccessRefused){
+                    journal.Remove("vault:"+key);PartImport.Save(path,journal);throw;
                 } catch(Exception ex){throw new IOException(doc.S("FileName")+" — "+ex.Message+"\nЖурнал: "+path,ex);}
             }
             return String.Format("Загружено документов: {0}, байт: {1:N0}. Проверено по журналу: {2}.",completed,sent,verified);

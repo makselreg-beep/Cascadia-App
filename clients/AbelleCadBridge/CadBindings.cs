@@ -32,7 +32,7 @@ internal static class CadBindings
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
             if(!File.Exists(path))throw new IOException("Отсутствует журнал создания Parts и загрузки документов.");
-            var journal=Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path));
+            var journal=api.Import.Read(api);
             Reuse.Check(api,rows,journal,path);
             var targets=new List<Target>();
             var seen=new HashSet<string>();
@@ -74,6 +74,7 @@ internal static class CadBindings
                 progress.Report(String.Format("Привязка {0}/{1} • {2}",submitted+matched+1,targets.Count,t.Key));
                 var binding=t.Read(api,false);
                 string key="binding:"+t.Part;
+                api.Import.ActiveKey=key;
                 if(binding==null){
                     if(t.RequireExisting)
                         throw new IOException("Подтверждённая привязка исчезла: "+t.Key);

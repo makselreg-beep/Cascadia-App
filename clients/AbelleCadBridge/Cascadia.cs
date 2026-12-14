@@ -31,6 +31,11 @@ internal sealed class Cascadia
     }
 
     internal string Server { get { return origin.AbsoluteUri; } }
+    internal string UserId {get; private set;}
+    internal Recovery Import;
+    internal sealed class AccessRefused : IOException {
+        internal AccessRefused(string message):base(message){}
+    }
     internal Map Binding(string document,string version,string part,int index,bool create) {
         string path="files/cad-documents/"+Guid.Parse(document)+"/bindings";
         var body=new Map{{"versionId",Guid.Parse(version).ToString()},{"partId",Guid.Parse(part).ToString()},
@@ -118,6 +123,9 @@ internal sealed class Cascadia
             using (var response = ex.Response as HttpWebResponse) {
                 if (response == null) throw;
                 int status=(int)response.StatusCode;
+                if(request.Method=="POST" && (status==401 || status==403) &&
+                    (request.RequestUri.AbsolutePath=="/api/v1/items" || request.RequestUri.AbsolutePath.EndsWith("/files/upload")))
+                    throw new AccessRefused("Запрос отклонён до записи (HTTP "+status+"). Проверьте сеанс и права доступа.");
                 if(request.RequestUri.AbsolutePath.EndsWith("/bindings") && status==409)
                     throw new IOException("Конфликт CAD: Part связан с другим документом, версией или исполнением.");
                 if(request.RequestUri.AbsolutePath=="/api/v1/relationships/batch-create" &&
@@ -145,6 +153,7 @@ internal sealed class Cascadia
 
     internal void Login(string username,string password) {
         Request("auth/login",new Map { {"username",username.Trim()},{"password",password} });
+        UserId=Guid.Parse(((Map)Request("auth/session")["user"]).S("id")).ToString();
     }
 
     List<Map> Pages(string route,string field) {

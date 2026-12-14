@@ -69,3 +69,5 @@ Source and destination membership changes are recorded in paired commits. Curren
 Use the root Vault version UUID as document identity, propagate it explicitly, and pin each Part version to an exact Vault version and embodiment index. A shared document requires coordinated editing before content replacement can be enabled. See [model and API](CAD_BRIDGE_022_UPGRADE.md).
 
 2026-12-14 — Bridge 5.4 (base a9067b4) uses an opt-in single-version rule on the existing binding endpoint. The version-scoped database primary key cannot detect a Part binding on another version. A read-only preflight checks by Part and the server repeats that check under the Part row lock at write time. Other callers retain version-scoped semantics. Conflicts disclose no identifiers of other documents.
+
+2026-12-14 — From Bridge 5.6.1, plan, decisions and receipts share one atomic import-specific file. The canonical import ID, authenticated server/user and plan digest are checked on read. Exclusive session ownership prevents concurrent editing. Legacy server-only journals cannot establish this identity and are not adopted automatically.

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -124,7 +124,7 @@ internal sealed partial class Bridge
     void RestoreRecordedChoices(){
         string path=PartImport.JournalPath(api);
         if(!File.Exists(path))return;
-        var journal=Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path));
+        var journal=api.Import.Read(api);
         foreach(var p in Proposals){
             Map choice;
             if(!String.IsNullOrEmpty(p.ConfirmedDocument) || !String.IsNullOrEmpty(p.ConfirmedPart) || p.ExplicitNew)continue;
@@ -178,5 +178,9 @@ internal sealed partial class Bridge
             totals.Text=String.Format("Новые Parts: {0}   Используемые: {1}   Новые файлы: {2}   Идентичные: {3}   Конфликты: {4}",parts.Count-reused,reused,upload.Count,matchedDocs.Count,conflicts.Count)+Environment.NewLine+plan.S("hashCoverage");
         }finally{rendering=false;}
         ShowChoices();
+        if(!busy && api!=null && api.Import!=null){
+            try{api.Import.SavePlan(api,plan);}
+            catch(Exception ex){MessageBox.Show(this,ex.Message,"Не удалось сохранить план");}
+        }
     }
 }

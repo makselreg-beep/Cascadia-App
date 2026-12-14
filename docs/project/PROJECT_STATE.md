@@ -130,3 +130,5 @@ Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.
 2026-12-14 — Bridge 5.4 on codex/abelle-cad-bridge-v01, based on a9067b4. Built client and verified embodiment linking against the updated API running from source in an isolated environment. Deployment requires the updated API; no schema migration.
 
 2026-12-14 — Bridge 5.5 on codex/abelle-cad-bridge-v01 (base d0998cb) executes explicit Part and version reuse across the four individual operations. Mixed-plan acceptance passed against the isolated step 5.4 API.
+
+2026-12-14 — Bridge 5.6.1 on codex/abelle-cad-bridge-v01, base 7658c9a. The built client can reopen a plan and reconcile its import-specific journal against the authenticated server. Isolated process-interruption acceptance passed.

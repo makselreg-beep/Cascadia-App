@@ -32,16 +32,14 @@ internal static class PartImport
     }
 
     internal static string JournalPath(Cascadia api) {
-        string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Abelle","CadBridge","PartImports");
-        Directory.CreateDirectory(folder);
-        using(var hash=SHA256.Create())
-            return Path.Combine(folder,BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(api.Server))).Replace("-","")+".json");
+        if(api.Import==null)throw new IOException("Откройте сохранённый импорт или подготовьте новый план.");
+        return api.Import.PathName;
     }
 
     internal static string Run(Cascadia api,List<Proposal> rows,IProgress<string> progress) {
         string path=JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
-            var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            var journal=api.Import.Read(api);
             Reuse.Check(api,rows,journal,path);
             var pending=new List<Proposal>();
             var seen=new HashSet<string>();
@@ -61,6 +59,7 @@ internal static class PartImport
             }
             int created=0;
             foreach(var p in pending) {
+                api.Import.ActiveKey=p.Key;
                 progress.Report(String.Format("Создание {0}/{1} • {2}",created+1,pending.Count,p.Name));
                 var entry=new Map {{"state","pending"},{"server",api.Server},{"designId",p.TargetDesign},{"name",p.Name},
                     {"marking",p.Marking},{"embodimentIndex",p.Embodiment},{"objectType",p.Type}};
@@ -72,6 +71,8 @@ internal static class PartImport
                     entry["partId"]=item["id"]; entry["masterId"]=item["masterId"]; entry["state"]="created";
                     Save(path,journal);
                     created++;
+                } catch(Cascadia.AccessRefused){
+                    journal.Remove(p.Key);Save(path,journal);throw;
                 } catch(Exception ex) {
                     throw new IOException(p.Key+" — "+ex.Message+"\nСоздано до ошибки: "+created+". Сверьте результат с сервером. Журнал: "+path,ex);
                 }

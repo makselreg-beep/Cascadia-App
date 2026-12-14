@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -28,6 +28,40 @@ internal sealed partial class Bridge
     readonly Button createBom=new Button {Text="Создать BOM",AutoSize=true};
     readonly Button uploadFiles=new Button {Text="Загрузить файлы",AutoSize=true};
     readonly Button bindCad=new Button {Text="Привязать CAD",AutoSize=true};
+    readonly Button openImport=new Button {Text="Открыть импорт",AutoSize=true};
+    readonly DataGridView operations=new DataGridView{Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill};
+    readonly Label remaining=new Label{Dock=DockStyle.Top,AutoSize=true};
+
+    async Task ShowOperations(){
+        var rows=await Task.Run(()=>api.Import.Inspect(api,plan));
+        operations.DataSource=rows;
+        string[] headers={"Этап","Ключ объекта","Состояние","Причина"};
+        for(int i=0;i<headers.Length;i++)operations.Columns[i].HeaderText=headers[i];
+        var tasks=rows.Where(o=>o.Step!="Последняя ошибка").ToList();
+        int done=tasks.Count(o=>o.State==Recovery.Done);
+        remaining.Text=String.Format("Выполнено {0} • Осталось {1} • Заблокировано {2}\n{3}",
+            done,tasks.Count-done,tasks.Count(o=>o.Blocks),api.Import.PathName);
+    }
+    async Task<string> ExecuteStage(string stage,Func<string> run){
+        var session=api.Import;
+        session.SavePlan(api,plan);
+        session.ActiveKey=null;
+        Exception failure=null;
+        string outcome=null;
+        try{
+            outcome=await Task.Run(()=>{
+                var blocked=session.Inspect(api,plan).FirstOrDefault(o=>o.Blocks);
+                if(blocked!=null)throw new IOException(blocked.ObjectKey+" — "+blocked.State+". "+blocked.Detail);
+                string result=run();
+                var j=session.Read(api);
+                if(j.Remove("$error"))PartImport.Save(session.PathName,j);
+                return result;
+            });
+        }catch(Exception ex){session.Failure(api,stage,ex);failure=ex;}
+        await ShowOperations();
+        if(failure!=null)throw new IOException(failure.Message,failure);
+        return outcome;
+    }
 
     async Task UploadFiles(FlowLayoutPanel tools){
         grid.EndEdit();
@@ -51,6 +85,8 @@ internal sealed partial class Bridge
                     new KeyValuePair<string,string>(p.Key,p.Marking+" "+p.Name+" • "+p.Embodiment+" • "+DesignName(p.TargetDesign))).ToList();
                 cell.DataSource=choices;
                 if(choices.Count==1)cell.Value=choices[0].Key;
+                var saved=plan.ContainsKey("uploadOwners")?(Map)plan["uploadOwners"]:null;
+                if(saved!=null && choices.Any(x=>x.Key==saved.S(doc.S("DocumentKey"))))cell.Value=saved.S(doc.S("DocumentKey"));
             }
             var confirm=new Button{Text="Подтвердить загрузку и проверить журнал",Dock=DockStyle.Bottom,AutoSize=true};
             confirm.Click+=delegate{
@@ -65,10 +101,11 @@ internal sealed partial class Bridge
             dialog.Controls.Add(table); dialog.Controls.Add(confirm);
             if(dialog.ShowDialog(this)!=DialogResult.OK)return;
         }
+        plan["uploadOwners"]=owners.ToDictionary(pair=>pair.Key,pair=>(object)pair.Value.Key);
         SetBusy(true); grid.Enabled=tools.Enabled=false;
         try {
             var progress=new Progress<string>(s=>connection.Text=s);
-            string result=await Task.Run(()=>VaultImport.Run(api,docs,parts,owners,progress));
+            string result=await ExecuteStage("Vault",()=>VaultImport.Run(api,docs,parts,owners,progress));
             MessageBox.Show(this,result);
         }catch(Exception ex){MessageBox.Show(this,ex.Message,"Загрузка остановлена");}
         finally{grid.Enabled=tools.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
@@ -92,6 +129,24 @@ internal sealed partial class Bridge
         tools.Controls.Add(createBom);
         tools.Controls.Add(uploadFiles);
         tools.Controls.Add(bindCad);
+        buttons.Controls.Add(openImport);
+        openImport.Click+=async delegate{
+            Directory.CreateDirectory(Recovery.Folder);
+            using(var d=new OpenFileDialog{InitialDirectory=Recovery.Folder,Filter="Журнал импорта (*.json)|*.json"}){
+                if(d.ShowDialog(this)!=DialogResult.OK)return;
+                SetBusy(true);
+                try{
+                    if(api.Import==null || !String.Equals(api.Import.PathName,d.FileName,StringComparison.OrdinalIgnoreCase)){
+                        Map restored;
+                        var session=Recovery.Open(api,d.FileName,out restored);
+                        if(api.Import!=null)api.Import.Dispose();
+                        api.Import=session;plan=restored;
+                    }
+                    RefreshReview();await ShowOperations();tabs.SelectedIndex=2;
+                }catch(Exception ex){MessageBox.Show(this,ex.Message,"Открытие импорта");}
+                finally{SetBusy(false);}
+            }
+        };
         bindCad.Click+=async delegate{
             grid.EndEdit(); RenderRows();
             if(((List<object>)plan["structuralConflicts"]).Count!=0){MessageBox.Show(this,"Устраните структурные конфликты плана.");return;}
@@ -102,7 +157,7 @@ internal sealed partial class Bridge
             SetBusy(true); tools.Enabled=grid.Enabled=false;
             try {
                 var progress=new Progress<string>(s=>connection.Text=s);
-                MessageBox.Show(this,await Task.Run(()=>CadBindings.Run(api,parts,documents,progress)));
+                MessageBox.Show(this,await ExecuteStage("Привязка CAD",()=>CadBindings.Run(api,parts,documents,progress)));
             }catch(Exception ex){MessageBox.Show(this,ex.Message,"Привязка CAD остановлена");}
             finally{tools.Enabled=grid.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
         };
@@ -121,7 +176,7 @@ internal sealed partial class Bridge
             SetBusy(true); grid.Enabled=tools.Enabled=false;
             try {
                 var progress=new Progress<string>(s=>connection.Text=s);
-                string result=await Task.Run(()=>BomImport.Run(api,rows,lines,progress));
+                string result=await ExecuteStage("BOM",()=>BomImport.Run(api,rows,lines,progress));
                 MessageBox.Show(this,result);
             } catch(Exception ex){MessageBox.Show(this,ex.Message,"Создание BOM остановлено");}
             finally {grid.Enabled=tools.Enabled=true; SetBusy(false);connection.Text="Подключено • "+api.Server;}
@@ -139,7 +194,7 @@ internal sealed partial class Bridge
             SetBusy(true); grid.Enabled=tools.Enabled=false;
             try {
                 var progress=new Progress<string>(s=>connection.Text=s);
-                string result=await Task.Run(()=>PartImport.Run(api,rows,progress));
+                string result=await ExecuteStage("Part",()=>PartImport.Run(api,rows,progress));
                 MessageBox.Show(this,result);
             } catch(Exception ex){MessageBox.Show(this,ex.Message,"Создание остановлено");}
             finally {grid.Enabled=tools.Enabled=true; SetBusy(false);connection.Text="Подключено • "+api.Server;}
@@ -147,6 +202,9 @@ internal sealed partial class Bridge
         page.Controls.AddRange(new Control[]{grid,detail,results,totals,tools});
         tabs.TabPages.Add(cad);
         tabs.TabPages.Add(page);
+        var recovery=new TabPage("Ход импорта");
+        recovery.Controls.AddRange(new Control[]{operations,remaining});
+        tabs.TabPages.Add(recovery);
         Controls.AddRange(new Control[]{tabs,buttons,auth});
         address.TextChanged+=delegate{Disconnect();};
         username.TextChanged+=delegate{Disconnect();};
@@ -157,9 +215,13 @@ internal sealed partial class Bridge
         UpdateActions();
     }
     void Disconnect(){
+        if(api!=null && api.Import!=null)api.Import.Dispose();
         api=null; designs.Items.Clear(); connection.Text="Нет подключения"; ClearPlan();
     }
-    void ClearPlan(){plan=null; grid.Rows.Clear(); detail.Clear(); totals.Text=results.Text=""; UpdateActions();}
+    void ClearPlan(){
+        if(api!=null && api.Import!=null){api.Import.Dispose();api.Import=null;}
+        plan=null; operations.DataSource=null;remaining.Text="";grid.Rows.Clear(); detail.Clear(); totals.Text=results.Text=""; UpdateActions();
+    }
     void UpdateActions(){
         read.Enabled=!busy && !reading;
         prepare.Enabled=!reading && !busy && json!=null && api!=null && designs.SelectedItem!=null;
@@ -168,14 +230,17 @@ internal sealed partial class Bridge
         createBom.Enabled=createParts.Enabled;
         uploadFiles.Enabled=createParts.Enabled;
         bindCad.Enabled=createParts.Enabled;
+        openImport.Enabled=!busy && !reading && api!=null;
     }
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;
+        grid.Enabled=!busy;
+        if(export.Parent!=null)export.Parent.Enabled=!busy;
         UpdateActions();
         if(!busy && api!=null && plan!=null){
             try{
                 string path=PartImport.JournalPath(api);
-                var j=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+                var j=api.Import.Read(api);
                 var parts=Proposals.Where(p=>j.ContainsKey(p.Key)).Select(p=>j[p.Key]).ToList();
                 var docs=(List<Map>)plan["physicalDocuments"];
                 var uploaded=docs.Where(d=>j.ContainsKey("vault:"+d.S("DocumentKey")) && j["vault:"+d.S("DocumentKey")].S("state")=="verified").ToList();
@@ -204,6 +269,8 @@ internal sealed partial class Bridge
     }
     async Task Prepare(){
         var previous=plan;
+        if(previous!=null && MessageBox.Show(this,"Подготовить отдельный новый импорт? Для продолжения текущего используйте его уже сохранённый план.",
+            "Новый импорт",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
         SetBusy(true);
         var choice=(Choice)designs.SelectedItem;
         string url=address.Text, snapshot=json;
@@ -234,13 +301,17 @@ internal sealed partial class Bridge
                 foreach(var part in (List<Proposal>)result["parts"])part.Matches=lookup[part.Hash].ToList();
                 return result;
             });
-            plan=next;
+            var newSession=Recovery.Create(api,next);
+            if(api.Import!=null)api.Import.Dispose();
+            api.Import=newSession;plan=next;
             RestoreAssignments(previous,available);
             RestoreRecordedChoices();
             RefreshReview();
+            api.Import.SavePlan(api,plan);
+            await ShowOperations();
             tabs.SelectedIndex=1;
             connection.Text="Подключено • "+choice;
-        } catch(Exception ex){plan=previous;connection.Text="Ошибка обновления каталога";MessageBox.Show(this,ex.Message);}
+        } catch(Exception ex){connection.Text="Ошибка подготовки плана";MessageBox.Show(this,ex.Message);}
         finally{SetBusy(false);}
     }
     void ExportPlan(){

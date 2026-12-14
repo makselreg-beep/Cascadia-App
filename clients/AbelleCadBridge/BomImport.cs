@@ -59,7 +59,7 @@ internal static class BomImport
     internal static string Run(Cascadia api,List<Proposal> parts,List<Map> planLines,IProgress<string> progress) {
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
-            var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            var journal=api.Import.Read(api);
             Reuse.Check(api,parts,journal,path);
             var nodes=new Dictionary<string,Node>();
             var masters=new HashSet<string>();
@@ -84,6 +84,7 @@ internal static class BomImport
             foreach(var parent in nodes.Values.Where(n=>n.Children.Count>0)) {
                 progress.Report("BOM "+(++index)+" • "+parent.Key);
                 string key="bom:"+parent.Id;
+                api.Import.ActiveKey=key;
                 var actual=Inspect(api,parent,journal.ContainsKey(key));
                 bool empty=actual.Count==0;
                 if(empty) {

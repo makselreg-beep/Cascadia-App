@@ -31,6 +31,37 @@ internal sealed class Cascadia
     }
 
     internal string Server { get { return origin.AbsoluteUri; } }
+    internal Map CadDocument(string id) {return Request("files/cad-documents/"+Guid.Parse(id));}
+
+    internal Map Upload(string owner,FileStream source,Action<long> transferred) {
+        string boundary="abelle-"+Guid.NewGuid().ToString("N");
+        string name=Path.GetFileName(source.Name);
+        if(name.IndexOfAny(new[]{'"','\r','\n'})>=0)throw new IOException("Недопустимое имя файла.");
+        byte[] header=Encoding.UTF8.GetBytes("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+name+"\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        byte[] trailer=Encoding.ASCII.GetBytes("\r\n--"+boundary+"--\r\n");
+        var request=(HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/items/"+Guid.Parse(owner)+"/files/upload"));
+        request.CookieContainer=cookies; request.AllowAutoRedirect=false;
+        request.Proxy=origin.IsLoopback?null:WebRequest.DefaultWebProxy;
+        request.Method="POST"; request.AllowWriteStreamBuffering=false;
+        request.ContentType="multipart/form-data; boundary="+boundary;
+        request.ContentLength=checked(source.Length+header.Length+trailer.Length);
+        using(var output=request.GetRequestStream()){
+            output.Write(header,0,header.Length);
+            var buffer=new byte[131072];
+            int count;
+            while((count=source.Read(buffer,0,buffer.Length))>0){
+                output.Write(buffer,0,count);
+                transferred(source.Position);
+            }
+            output.Write(trailer,0,trailer.Length);
+        }
+        using(var response=GetResponse(request,false))
+        using(var reader=new StreamReader(response.GetResponseStream())){
+            if(response.StatusCode!=HttpStatusCode.Created)throw new IOException("HTTP "+(int)response.StatusCode);
+            var data=(Map)Data.Json().Deserialize<Map>(reader.ReadToEnd())["data"];
+            return data.Rows("files").Single();
+        }
+    }
     internal Map CreatePart(Proposal part) {
         var metadata = new Map { {"marking",part.Marking},{"objectType",part.Type},{"embodimentIndex",part.Embodiment} };
         var data = Request("items", new Map { {"itemType","Part"},{"designId",part.TargetDesign},{"name",part.Name},

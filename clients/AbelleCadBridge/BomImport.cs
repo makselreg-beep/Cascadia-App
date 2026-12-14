@@ -12,6 +12,10 @@ internal static class BomImport
         internal readonly Dictionary<string,int> Children=new Dictionary<string,int>();
     }
 
+    internal static string ResolveOwner(Cascadia api,Proposal p,Dictionary<string,Map> journal) {
+        return Resolve(api,p,journal).Id;
+    }
+
     static Node Resolve(Cascadia api,Proposal p,Dictionary<string,Map> journal) {
         string id=p.ConfirmedPart;
         Map entry;

@@ -25,6 +25,51 @@ internal sealed partial class Bridge
     bool busy;
     readonly Button createParts=new Button {Text="Создать Parts",AutoSize=true};
     readonly Button createBom=new Button {Text="Создать BOM",AutoSize=true};
+    readonly Button uploadFiles=new Button {Text="Загрузить файлы",AutoSize=true};
+
+    async Task UploadFiles(FlowLayoutPanel tools){
+        grid.EndEdit();
+        RenderRows();
+        if(((List<object>)plan["structuralConflicts"]).Count!=0){
+            MessageBox.Show(this,"Устраните структурные конфликты плана.");return;
+        }
+        var docs=(List<Map>)plan["physicalDocuments"];
+        var owners=new Dictionary<string,Proposal>();
+        using(var dialog=new Form{Text="Подтверждение загрузки в "+api.Server,Width=900,Height=460,StartPosition=FormStartPosition.CenterParent}){
+            var table=new DataGridView{Dock=DockStyle.Fill,AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false};
+            table.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="Физический файл",ReadOnly=true,AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
+            table.Columns.Add(new DataGridViewComboBoxColumn{HeaderText="Part-владелец • исполнение • Design",Width=420});
+            foreach(var doc in (List<Map>)plan["filesForUpload"]){
+                var row=table.Rows[table.Rows.Add()]; row.Tag=doc;
+                row.Cells[0].Value=doc.S("FileName");
+                var cell=(DataGridViewComboBoxCell)row.Cells[1];
+                cell.DisplayMember="Value"; cell.ValueMember="Key";
+                var choices=Proposals.Where(p=>p.DocumentKey==doc.S("DocumentKey")).Select(p=>
+                    new KeyValuePair<string,string>(p.Key,p.Marking+" "+p.Name+" • "+p.Embodiment+" • "+DesignName(p.TargetDesign))).ToList();
+                cell.DataSource=choices;
+                if(choices.Count==1)cell.Value=choices[0].Key;
+            }
+            var confirm=new Button{Text="Подтвердить загрузку и проверить журнал",Dock=DockStyle.Bottom,AutoSize=true};
+            confirm.Click+=delegate{
+                table.EndEdit();owners.Clear();
+                foreach(DataGridViewRow row in table.Rows){
+                    var owner=Proposals.FirstOrDefault(p=>p.Key==Convert.ToString(row.Cells[1].Value));
+                    if(owner==null){MessageBox.Show(dialog,"Выберите Part-владельца для "+row.Cells[0].Value);return;}
+                    owners.Add(((Map)row.Tag).S("DocumentKey"),owner);
+                }
+                dialog.DialogResult=DialogResult.OK;
+            };
+            dialog.Controls.Add(table); dialog.Controls.Add(confirm);
+            if(dialog.ShowDialog(this)!=DialogResult.OK)return;
+        }
+        SetBusy(true); grid.Enabled=tools.Enabled=false;
+        try {
+            var progress=new Progress<string>(s=>connection.Text=s);
+            string result=await Task.Run(()=>VaultImport.Run(api,docs,owners,progress));
+            MessageBox.Show(this,result);
+        }catch(Exception ex){MessageBox.Show(this,ex.Message,"Загрузка остановлена");}
+        finally{grid.Enabled=tools.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
+    }
 
     sealed class Choice {
         internal Map Design;
@@ -42,6 +87,8 @@ internal sealed partial class Bridge
         SetupReview(tools);
         tools.Controls.Add(createParts);
         tools.Controls.Add(createBom);
+        tools.Controls.Add(uploadFiles);
+        uploadFiles.Click+=async delegate{await UploadFiles(tools);};
         createBom.Click+=async delegate {
             grid.EndEdit();
             RenderRows();
@@ -101,6 +148,7 @@ internal sealed partial class Bridge
         export.Enabled=!busy && plan!=null;
         createParts.Enabled=!busy && !reading && plan!=null && api!=null;
         createBom.Enabled=createParts.Enabled;
+        uploadFiles.Enabled=createParts.Enabled;
     }
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;

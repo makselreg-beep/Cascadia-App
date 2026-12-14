@@ -124,3 +124,5 @@ Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.
 2026-12-13 — On codex/abelle-cad-bridge-v01, based on c63430ed, Bridge v0.3 step 5.1 creates Parts in individually assigned Designs and records returned item and master IDs locally. Windows EXE built. Isolated API/database check passed for three Parts across two Designs and a second process skipped all three. Manual WinForms acceptance remains open.
 
 2026-12-13 — Bridge v0.3 step 5.2 on codex/abelle-cad-bridge-v01 (base 336577b) supports confirmed, additive BOM creation. The isolated cross-Design check passed. The client build is available under clients/AbelleCadBridge/bin/v0.3.
+
+2026-12-14 — CAD Bridge 5.3 on codex/abelle-cad-bridge-v01, based on c61fe3c. Physical-file upload and receipt verification passed against the isolated bridge053 service. Built EXE is in clients/AbelleCadBridge/bin/v0.3.

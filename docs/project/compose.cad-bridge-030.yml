@@ -1,0 +1,7 @@
+services:
+  app:
+    image: cascadia-plm3-app:bridge-030
+    pull_policy: never
+  jobs-worker:
+    image: cascadia-plm3-jobs-worker:bridge-022
+    pull_policy: never

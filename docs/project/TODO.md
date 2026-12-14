@@ -34,3 +34,5 @@ Checkout generations, the group checkout implementation, the Parts UI, transacti
 2026-12-14 — Recovery and ambiguous-upload blocking checked on an isolated Vault. Manual UI acceptance and administrative reconciliation of ambiguous writes remain separate from the automated fixture.
 
 2026-12-14 — Step 5.6.2 implemented and exercised through the compiled orchestration code. Manual WinForms confirmation, owner selection and progress display remain outside the automated fixture.
+
+2026-12-14 — Step 5.7.1a release preparation complete. Deployment of the app image remains a separate operation. No migration or worker update is required.

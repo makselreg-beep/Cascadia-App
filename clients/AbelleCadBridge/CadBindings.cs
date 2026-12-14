@@ -71,6 +71,7 @@ internal static class CadBindings
             }
             int submitted=0,matched=0;
             foreach(var t in targets){
+                api.Import.Checkpoint();
                 progress.Report(String.Format("Привязка {0}/{1} • {2}",submitted+matched+1,targets.Count,t.Key));
                 var binding=t.Read(api,false);
                 string key="binding:"+t.Part;
@@ -90,6 +91,7 @@ internal static class CadBindings
                 receipt["bindingId"]=new Map{{"versionId",binding["versionId"]},{"partId",binding["partId"]}};
                 journal[key]=receipt;
                 PartImport.Save(path,journal);
+                api.Import.Completed("Привязка CAD",t.Key);
             }
             return String.Format("Отправлено привязок: {0}. Уже совпадали: {1}.",submitted,matched);
         }

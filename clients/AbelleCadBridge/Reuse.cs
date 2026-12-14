@@ -13,7 +13,7 @@ internal static class Reuse
     }
 
     // Called under the same journal lock as the operation, before any server writes.
-    internal static void Check(Cascadia api,List<Proposal> rows,Dictionary<string,Map> journal,string path) {
+    internal static void Check(Cascadia api,List<Proposal> rows,Dictionary<string,Map> journal,string path,bool persist=true) {
         bool changed=false;
         var chosenParts=new HashSet<string>();
         foreach(var group in rows.GroupBy(p=>p.DocumentKey)){
@@ -103,6 +103,6 @@ internal static class Reuse
                 changed=true;
             }
         }
-        if(changed)PartImport.Save(path,journal);
+        if(changed && persist)PartImport.Save(path,journal);
     }
 }

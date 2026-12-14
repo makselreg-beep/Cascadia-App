@@ -13,6 +13,9 @@ internal sealed class Recovery : IDisposable
     internal readonly string PathName,Id;
     readonly FileStream lease;
     internal string ActiveKey;
+    internal AssemblyImport Workflow;
+    internal void Checkpoint(){if(Workflow!=null)Workflow.Checkpoint();}
+    internal void Completed(string stage,string key){if(Workflow!=null)Workflow.Completed(stage,key);}
     internal const string Waiting="Ожидает выполнения", Done="Выполнена", Unknown="Неопределённый результат", Conflict="Конфликт", Error="Ошибка";
 
     Recovery(string path){

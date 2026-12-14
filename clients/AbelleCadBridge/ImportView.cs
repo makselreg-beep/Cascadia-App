@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Windows.Forms;
 using System.Threading.Tasks;
+using System.Threading;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
 internal sealed partial class Bridge
@@ -29,11 +30,18 @@ internal sealed partial class Bridge
     readonly Button uploadFiles=new Button {Text="Загрузить файлы",AutoSize=true};
     readonly Button bindCad=new Button {Text="Привязать CAD",AutoSize=true};
     readonly Button openImport=new Button {Text="Открыть импорт",AutoSize=true};
+    readonly Button importAll=new Button {Text="Импортировать сборку",AutoSize=true};
+    readonly Button stopImport=new Button {Text="Остановить после операции",AutoSize=true,Visible=false};
+    readonly Label runStatus=new Label {Dock=DockStyle.Bottom,AutoSize=true};
+    CancellationTokenSource stopping;
     readonly DataGridView operations=new DataGridView{Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill};
     readonly Label remaining=new Label{Dock=DockStyle.Top,AutoSize=true};
 
     async Task ShowOperations(){
         var rows=await Task.Run(()=>api.Import.Inspect(api,plan));
+        DisplayOperations(rows);
+    }
+    void DisplayOperations(List<Recovery.Operation> rows){
         operations.DataSource=rows;
         string[] headers={"Этап","Ключ объекта","Состояние","Причина"};
         for(int i=0;i<headers.Length;i++)operations.Columns[i].HeaderText=headers[i];
@@ -63,6 +71,32 @@ internal sealed partial class Bridge
         return outcome;
     }
 
+    async Task ImportAssembly(){
+        if(busy || reading || plan==null)return;
+        grid.EndEdit();RenderRows();SetBusy(true);
+        stopping=new CancellationTokenSource();
+        try{
+            var progress=new Progress<string>(s=>runStatus.Text=s);
+            var workflow=new AssemblyImport(api,plan,progress,stopping.Token);
+            connection.Text="Проверка плана…";
+            string summary=await Task.Run(()=>workflow.Preview());
+            stopping.Token.ThrowIfCancellationRequested();
+            var owners=ConfirmOwners("Подтверждение импорта сборки","Импортировать сборку",summary);
+            if(owners==null)return;
+            tabs.SelectedIndex=2;stopImport.Visible=stopImport.Enabled=true;
+            string result=await Task.Run(()=>workflow.Run(owners));
+            DisplayOperations(workflow.Verified.Where(r=>r.Step!="Последняя ошибка").ToList());
+            MessageBox.Show(this,result,"Импорт завершён");
+        }catch(OperationCanceledException){
+            runStatus.Text="Импорт остановлен. Для продолжения нажмите «Импортировать сборку».";
+        }catch(Exception ex){
+            runStatus.Text="Импорт остановлен: "+ex.Message;
+            MessageBox.Show(this,ex.Message,"Импорт остановлен");
+        }finally{
+            stopImport.Visible=false;stopping.Dispose();stopping=null;SetBusy(false);connection.Text="Подключено • "+api.Server;
+        }
+    }
+
     async Task UploadFiles(FlowLayoutPanel tools){
         grid.EndEdit();
         RenderRows();
@@ -71,8 +105,21 @@ internal sealed partial class Bridge
         }
         var docs=(List<Map>)plan["physicalDocuments"];
         var parts=Proposals.ToList();
+        var owners=ConfirmOwners("Подтверждение загрузки","Подтвердить загрузку","Сервер "+api.Server);
+        if(owners==null)return;
+        plan["uploadOwners"]=owners.ToDictionary(pair=>pair.Key,pair=>(object)pair.Value.Key);
+        SetBusy(true); grid.Enabled=tools.Enabled=false;
+        try {
+            var progress=new Progress<string>(s=>connection.Text=s);
+            string result=await ExecuteStage("Vault",()=>VaultImport.Run(api,docs,parts,owners,progress));
+            MessageBox.Show(this,result);
+        }catch(Exception ex){MessageBox.Show(this,ex.Message,"Загрузка остановлена");}
+        finally{grid.Enabled=tools.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
+    }
+
+    Dictionary<string,Proposal> ConfirmOwners(string title,string accept,string summary){
         var owners=new Dictionary<string,Proposal>();
-        using(var dialog=new Form{Text="Подтверждение загрузки в "+api.Server,Width=900,Height=460,StartPosition=FormStartPosition.CenterParent}){
+        using(var dialog=new Form{Text=title,Width=900,Height=460,StartPosition=FormStartPosition.CenterParent}){
             var table=new DataGridView{Dock=DockStyle.Fill,AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false};
             table.Columns.Add(new DataGridViewTextBoxColumn{HeaderText="Физический файл",ReadOnly=true,AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill});
             table.Columns.Add(new DataGridViewComboBoxColumn{HeaderText="Part-владелец • исполнение • Design",Width=420});
@@ -88,7 +135,7 @@ internal sealed partial class Bridge
                 var saved=plan.ContainsKey("uploadOwners")?(Map)plan["uploadOwners"]:null;
                 if(saved!=null && choices.Any(x=>x.Key==saved.S(doc.S("DocumentKey"))))cell.Value=saved.S(doc.S("DocumentKey"));
             }
-            var confirm=new Button{Text="Подтвердить загрузку и проверить журнал",Dock=DockStyle.Bottom,AutoSize=true};
+            var confirm=new Button{Text=accept,Dock=DockStyle.Bottom,AutoSize=true};
             confirm.Click+=delegate{
                 table.EndEdit();owners.Clear();
                 foreach(DataGridViewRow row in table.Rows){
@@ -98,19 +145,11 @@ internal sealed partial class Bridge
                 }
                 dialog.DialogResult=DialogResult.OK;
             };
-            dialog.Controls.Add(table); dialog.Controls.Add(confirm);
-            if(dialog.ShowDialog(this)!=DialogResult.OK)return;
+            dialog.Controls.Add(table); dialog.Controls.Add(confirm); dialog.Controls.Add(new Label{Text=summary,Dock=DockStyle.Top,AutoSize=true});
+            if(dialog.ShowDialog(this)!=DialogResult.OK)return null;
         }
-        plan["uploadOwners"]=owners.ToDictionary(pair=>pair.Key,pair=>(object)pair.Value.Key);
-        SetBusy(true); grid.Enabled=tools.Enabled=false;
-        try {
-            var progress=new Progress<string>(s=>connection.Text=s);
-            string result=await ExecuteStage("Vault",()=>VaultImport.Run(api,docs,parts,owners,progress));
-            MessageBox.Show(this,result);
-        }catch(Exception ex){MessageBox.Show(this,ex.Message,"Загрузка остановлена");}
-        finally{grid.Enabled=tools.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
+        return owners;
     }
-
     sealed class Choice {
         internal Map Design;
         public override string ToString(){return Design.S("name");}
@@ -130,6 +169,12 @@ internal sealed partial class Bridge
         tools.Controls.Add(uploadFiles);
         tools.Controls.Add(bindCad);
         buttons.Controls.Add(openImport);
+        buttons.Controls.AddRange(new Control[]{importAll,stopImport});
+        importAll.Click+=async delegate{await ImportAssembly();};
+        stopImport.Click+=delegate{if(stopping!=null){stopping.Cancel();stopImport.Enabled=false;connection.Text="Остановка запрошена";}};
+        FormClosing+=delegate(object sender,FormClosingEventArgs e){
+            if(stopping!=null){stopping.Cancel();e.Cancel=true;}
+        };
         openImport.Click+=async delegate{
             Directory.CreateDirectory(Recovery.Folder);
             using(var d=new OpenFileDialog{InitialDirectory=Recovery.Folder,Filter="Журнал импорта (*.json)|*.json"}){
@@ -203,7 +248,7 @@ internal sealed partial class Bridge
         tabs.TabPages.Add(cad);
         tabs.TabPages.Add(page);
         var recovery=new TabPage("Ход импорта");
-        recovery.Controls.AddRange(new Control[]{operations,remaining});
+        recovery.Controls.AddRange(new Control[]{operations,remaining,runStatus});
         tabs.TabPages.Add(recovery);
         Controls.AddRange(new Control[]{tabs,buttons,auth});
         address.TextChanged+=delegate{Disconnect();};
@@ -230,6 +275,7 @@ internal sealed partial class Bridge
         createBom.Enabled=createParts.Enabled;
         uploadFiles.Enabled=createParts.Enabled;
         bindCad.Enabled=createParts.Enabled;
+        importAll.Enabled=createParts.Enabled;
         openImport.Enabled=!busy && !reading && api!=null;
     }
     void SetBusy(bool value){

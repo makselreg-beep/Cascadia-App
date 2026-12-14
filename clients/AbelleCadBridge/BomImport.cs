@@ -56,6 +56,24 @@ internal static class BomImport
         return actual;
     }
 
+    static void AddLines(Dictionary<string,Node> nodes,List<Map> lines){
+        foreach(var edge in lines){
+            var parent=nodes[edge.S("parent")];
+            var child=nodes[edge.S("child")];
+            int quantity=Convert.ToInt32(edge["quantity"]);
+            if(quantity<=0 || parent==child)throw new IOException("Некорректная строка BOM: "+parent.Key);
+            parent.Children.Add(child.Id,quantity);
+        }
+    }
+    internal static void Preview(Cascadia api,List<Proposal> parts,List<Map> lines,Dictionary<string,Map> journal){
+        var nodes=parts.ToDictionary(p=>p.Key,p=>journal.ContainsKey(p.Key)?Resolve(api,p,journal):
+            new Node{Key=p.Key,Id="new:"+p.Key});
+        var mapped=nodes.Values.Where(n=>n.Master!=null).ToList();
+        if(mapped.Select(n=>n.Master).Distinct().Count()!=mapped.Count)throw new IOException("Повторное назначение одного Item Master.");
+        AddLines(nodes,lines);
+        if(nodes.Values.Any(n=>n.Children.Count>500))throw new IOException("Лимит API: 500 строк на сборку.");
+        foreach(var node in mapped)Inspect(api,node,journal.ContainsKey("bom:"+node.Id));
+    }
     internal static string Run(Cascadia api,List<Proposal> parts,List<Map> planLines,IProgress<string> progress) {
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
@@ -69,19 +87,14 @@ internal static class BomImport
                 if(!masters.Add(node.Master))throw new IOException("Несколько ключей плана указывают на один Item Master: "+p.Key);
                 nodes.Add(p.Key,node);
             }
-            foreach(var edge in planLines) {
-                var parent=nodes[edge.S("parent")];
-                var child=nodes[edge.S("child")];
-                int quantity=Convert.ToInt32(edge["quantity"]);
-                if(quantity<=0 || parent==child)throw new IOException("Некорректная строка BOM: "+parent.Key);
-                parent.Children.Add(child.Id,quantity);
-            }
+            AddLines(nodes,planLines);
             foreach(var parent in nodes.Values) {
                 if(parent.Children.Count>500)throw new IOException("Лимит API: 500 строк на сборку. "+parent.Key);
                 Inspect(api,parent,journal.ContainsKey("bom:"+parent.Id));
             }
             int added=0, matched=0, index=0;
             foreach(var parent in nodes.Values.Where(n=>n.Children.Count>0)) {
+                api.Import.Checkpoint();
                 progress.Report("BOM "+(++index)+" • "+parent.Key);
                 string key="bom:"+parent.Id;
                 api.Import.ActiveKey=key;
@@ -104,6 +117,7 @@ internal static class BomImport
                     {"relationships",actual.Select(r=>new Map{{"id",r["id"]},{"targetId",r["targetId"]},{"quantity",r["quantity"]}}).ToArray()}};
                 PartImport.Save(path,journal);
                 if(empty)added+=actual.Count; else matched+=actual.Count;
+                api.Import.Completed("BOM",parent.Key);
             }
             return String.Format("Строк в обработанных пустых BOM: {0}. Совпали: {1}.",added,matched);
         }

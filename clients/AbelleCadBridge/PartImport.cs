@@ -21,8 +21,12 @@ internal static class PartImport
                 stream.Flush(true);
             }
             const int replaceExisting=1, writeThrough=8;
-            if(!MoveFileEx(temp,path,replaceExisting | writeThrough))
-                throw new IOException("Не удалось сохранить журнал "+path,new Win32Exception(Marshal.GetLastWin32Error()));
+            for(int attempt=0;!MoveFileEx(temp,path,replaceExisting | writeThrough);attempt++){
+                int code=Marshal.GetLastWin32Error();
+                if(attempt>=5 || (code!=5 && code!=32 && code!=33))
+                    throw new IOException("Не удалось сохранить журнал "+path+" (Win32 "+code+")",new Win32Exception(code));
+                System.Threading.Thread.Sleep(40*(attempt+1));
+            }
         } finally {if(File.Exists(temp))File.Delete(temp);}
     }
 
@@ -59,6 +63,7 @@ internal static class PartImport
             }
             int created=0;
             foreach(var p in pending) {
+                api.Import.Checkpoint();
                 api.Import.ActiveKey=p.Key;
                 progress.Report(String.Format("Создание {0}/{1} • {2}",created+1,pending.Count,p.Name));
                 var entry=new Map {{"state","pending"},{"server",api.Server},{"designId",p.TargetDesign},{"name",p.Name},
@@ -71,6 +76,7 @@ internal static class PartImport
                     entry["partId"]=item["id"]; entry["masterId"]=item["masterId"]; entry["state"]="created";
                     Save(path,journal);
                     created++;
+                    api.Import.Completed("Part",p.Key);
                 } catch(Cascadia.AccessRefused){
                     journal.Remove(p.Key);Save(path,journal);throw;
                 } catch(Exception ex) {

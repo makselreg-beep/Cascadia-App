@@ -7,7 +7,7 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 
 internal static class VaultImport
 {
-    static FileStream OpenVerified(Map doc) {
+    internal static FileStream OpenVerified(Map doc) {
         string path=doc.S("FileName");
         if(!File.Exists(path))throw new IOException("Файл недоступен. Проверьте путь и обновите план: "+path);
         var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
@@ -75,6 +75,7 @@ internal static class VaultImport
             }
             int completed=0;
             foreach(var doc in queue){
+                api.Import.Checkpoint();
                 string key=doc.S("DocumentKey");
                 api.Import.ActiveKey="vault:"+key;
                 var receipt=new Map{{"documentKey",key},{"sha256",doc["FileSha256"]},{"ownerId",ids[key]},
@@ -86,6 +87,7 @@ internal static class VaultImport
                         long last=-1048576;
                         var file=api.Upload(ids[key],source,position=>{
                             if(position-last>=1048576 || position==source.Length){
+                                if(api.Import.Workflow!=null)api.Import.Workflow.Bytes=sent+position;
                                 progress.Report(String.Format("Документ {0}/{1} • {2:N0}/{3:N0} байт",completed+1,queue.Count,sent+position,total));
                                 last=position;
                             }
@@ -99,6 +101,7 @@ internal static class VaultImport
                         receipt["bytes"]=source.Length;
                         PartImport.Save(path,journal);
                         sent+=source.Length; completed++;
+                        api.Import.Completed("Vault",key);
                         progress.Report(String.Format("Сохранено в журнале: {0}/{1} • {2:N0} байт",completed,queue.Count,sent));
                     }
                 } catch(Cascadia.AccessRefused){

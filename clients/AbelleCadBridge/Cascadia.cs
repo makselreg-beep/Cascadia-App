@@ -31,6 +31,13 @@ internal sealed class Cascadia
     }
 
     internal string Server { get { return origin.AbsoluteUri; } }
+    internal Map Binding(string document,string version,string part,int index,bool create) {
+        string path="files/cad-documents/"+Guid.Parse(document)+"/bindings";
+        var body=new Map{{"versionId",Guid.Parse(version).ToString()},{"partId",Guid.Parse(part).ToString()},
+            {"embodimentIndex",index},{"singleVersion",true}};
+        var data=create?Request(path,body):Request(path+"?versionId="+body["versionId"]+"&partId="+body["partId"]+"&embodimentIndex="+index);
+        return (Map)data["binding"];
+    }
     internal Map CadDocument(string id) {return Request("files/cad-documents/"+Guid.Parse(id));}
 
     internal Map Upload(string owner,FileStream source,Action<long> transferred) {
@@ -111,6 +118,8 @@ internal sealed class Cascadia
             using (var response = ex.Response as HttpWebResponse) {
                 if (response == null) throw;
                 int status=(int)response.StatusCode;
+                if(request.RequestUri.AbsolutePath.EndsWith("/bindings") && status==409)
+                    throw new IOException("Конфликт CAD: Part связан с другим документом, версией или исполнением.");
                 if(request.RequestUri.AbsolutePath=="/api/v1/relationships/batch-create" &&
                     new[]{400,401,403,404,409,422,423}.Contains(status)) {
                     string reason=response.StatusDescription;

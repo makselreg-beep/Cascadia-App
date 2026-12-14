@@ -39,7 +39,7 @@ import {
   PermissionDeniedError,
   ValidationError,
 } from '@/errors'
-import { requireFileAccess } from '@/auth/access'
+import { requireFileAccess, requireItemAccess } from '@/auth/access'
 import { requirePermission } from '@/auth/server'
 import { AccessControlService } from '@/auth/AccessControlService'
 import { mountRoutes } from '@/api/route-registry'
@@ -361,10 +361,16 @@ app.post(
 // =============================================
 
 const documentPath = z.object({ documentId: z.string().uuid() })
+const bindingQuery = z.object({
+  partId: z.string().uuid(),
+  versionId: z.string().uuid(),
+  embodimentIndex: z.coerce.number().int().min(0).max(2147483647),
+})
 const embodimentBody = z.object({
   versionId: z.string().uuid(),
   partId: z.string().uuid(),
   embodimentIndex: z.number().int().min(0).max(2147483647),
+  singleVersion: z.boolean().optional(),
 })
 const bindingSchema = z.object({
   versionId: z.string().uuid(),
@@ -400,6 +406,44 @@ app.get(
   ),
 )
 
+app.get(
+  '/cad-documents/:documentId/bindings',
+  adapt(
+    apiHandler<{ documentId: string }>(
+      {
+        permission: ['documents', 'read'],
+        openapi: {
+          summary: 'Check a Part for a single compatible CAD version binding',
+          request: { params: documentPath, query: bindingQuery },
+        },
+      },
+      async ({ params, request, user }) => {
+        const { documentId } = documentPath.parse(params)
+        const { partId, versionId, embodimentIndex } = parseQuery(
+          request,
+          bindingQuery,
+        )
+        await requirePermission(request, 'parts', 'read')
+        await requireItemAccess(user.id, partId)
+        await requireFileAccess(versionId, user.id)
+        const doc = await FileService.cadDocument(
+          documentId,
+          await AccessControlService.getAccessScope(user.id),
+        )
+        if (!doc.versions.some((v) => v.versionId === versionId))
+          throw new NotFoundError('CAD document version', versionId)
+        return {
+          binding: await FileService.singleBinding(
+            partId,
+            versionId,
+            embodimentIndex,
+          ),
+        }
+      },
+    ),
+  ),
+)
+
 app.post(
   '/cad-documents/:documentId/bindings',
   adapt(
@@ -422,6 +466,7 @@ app.post(
             body.embodimentIndex,
             user.id,
             request,
+            body.singleVersion,
           ),
         }
       },

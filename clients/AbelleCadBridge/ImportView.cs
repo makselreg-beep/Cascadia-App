@@ -26,6 +26,7 @@ internal sealed partial class Bridge
     readonly Button createParts=new Button {Text="Создать Parts",AutoSize=true};
     readonly Button createBom=new Button {Text="Создать BOM",AutoSize=true};
     readonly Button uploadFiles=new Button {Text="Загрузить файлы",AutoSize=true};
+    readonly Button bindCad=new Button {Text="Привязать CAD",AutoSize=true};
 
     async Task UploadFiles(FlowLayoutPanel tools){
         grid.EndEdit();
@@ -88,6 +89,21 @@ internal sealed partial class Bridge
         tools.Controls.Add(createParts);
         tools.Controls.Add(createBom);
         tools.Controls.Add(uploadFiles);
+        tools.Controls.Add(bindCad);
+        bindCad.Click+=async delegate{
+            grid.EndEdit(); RenderRows();
+            if(((List<object>)plan["structuralConflicts"]).Count!=0){MessageBox.Show(this,"Устраните структурные конфликты плана.");return;}
+            if(MessageBox.Show(this,"Привязать Parts всего плана к загруженным версиям CAD и исполнениям на "+api.Server+"?",
+                "Привязка CAD",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            var parts=Proposals.ToList();
+            var documents=(List<Map>)plan["physicalDocuments"];
+            SetBusy(true); tools.Enabled=grid.Enabled=false;
+            try {
+                var progress=new Progress<string>(s=>connection.Text=s);
+                MessageBox.Show(this,await Task.Run(()=>CadBindings.Run(api,parts,documents,progress)));
+            }catch(Exception ex){MessageBox.Show(this,ex.Message,"Привязка CAD остановлена");}
+            finally{tools.Enabled=grid.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
+        };
         uploadFiles.Click+=async delegate{await UploadFiles(tools);};
         createBom.Click+=async delegate {
             grid.EndEdit();
@@ -149,6 +165,7 @@ internal sealed partial class Bridge
         createParts.Enabled=!busy && !reading && plan!=null && api!=null;
         createBom.Enabled=createParts.Enabled;
         uploadFiles.Enabled=createParts.Enabled;
+        bindCad.Enabled=createParts.Enabled;
     }
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;

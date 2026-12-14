@@ -22,7 +22,7 @@ internal static class VaultImport
         } catch { stream.Dispose(); throw; }
     }
 
-    static void VerifyReceipt(Cascadia api,Map doc,Map receipt) {
+    internal static void VerifyReceipt(Cascadia api,Map doc,Map receipt) {
         if(receipt.S("state")=="pending" || receipt.S("versionId")=="")
             throw new IOException("Неизвестен результат загрузки. Сверьте журнал и Vault: "+doc.S("FileName"));
         var record=api.CadDocument(receipt.S("documentId"));

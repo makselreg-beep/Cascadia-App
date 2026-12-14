@@ -3258,6 +3258,29 @@ export class FileService {
     if (pinned) throw new BoundCadDocumentError()
   }
 
+  static async singleBinding(
+    partId: string,
+    versionId: string,
+    embodimentIndex: number,
+    executor: TransactionClient | typeof db = db,
+  ) {
+    const links = await executor
+      .select()
+      .from(cadPartEmbodiments)
+      .where(eq(cadPartEmbodiments.partId, partId))
+    if (
+      links.some(
+        (link) =>
+          link.versionId !== versionId ||
+          link.embodimentIndex !== embodimentIndex,
+      )
+    )
+      throw new ConflictError(
+        'Part already has another CAD document, version or embodiment',
+      )
+    return links[0] ?? null
+  }
+
   static async bindEmbodiment(
     documentId: string,
     versionId: string,
@@ -3265,6 +3288,7 @@ export class FileService {
     embodimentIndex: number,
     userId: string,
     request: Request,
+    singleVersion = false,
   ) {
     return db.transaction(async (tx) => {
       const root = await this.lockDocument(tx, versionId)
@@ -3284,11 +3308,13 @@ export class FileService {
         .from(items)
         .where(inArray(items.id, [version.itemId, partId]))
         .orderBy(items.id)
-        .for('share')
+        .for('update')
       await requireFileAccess(versionId, userId)
       const { item } = await requireItemFileMutation(request, partId, userId)
       if (item.itemType !== 'Part')
         throw new ValidationError('A CAD embodiment requires a Part')
+      if (singleVersion)
+        await this.singleBinding(partId, versionId, embodimentIndex, tx)
       await tx
         .insert(cadPartEmbodiments)
         .values({ versionId, partId, embodimentIndex, createdBy: userId })

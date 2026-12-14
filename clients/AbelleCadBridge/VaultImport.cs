@@ -35,10 +35,11 @@ internal static class VaultImport
             throw new IOException("Журнал, план и версия Vault расходятся: "+doc.S("FileName"));
     }
 
-    internal static string Run(Cascadia api,List<Map> documents,Dictionary<string,Proposal> owners,IProgress<string> progress) {
+    internal static string Run(Cascadia api,List<Map> documents,List<Proposal> parts,Dictionary<string,Proposal> owners,IProgress<string> progress) {
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
             var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            Reuse.Check(api,parts,journal,path);
             var queue=new List<Map>();
             var ids=new Dictionary<string,string>();
             var seen=new HashSet<string>();
@@ -61,7 +62,11 @@ internal static class VaultImport
                     continue;
                 }
                 Proposal owner;
-                if(!owners.TryGetValue(key,out owner))continue;
+                if(journal.ContainsKey("reuse:"+key)){
+                    if(owners.ContainsKey(key))throw new IOException("Одновременно выбраны загрузка и использование документа: "+key);
+                    continue;
+                }
+                if(!owners.TryGetValue(key,out owner))throw new IOException("Не выбран владелец: "+key);
                 if(owner.DocumentKey!=key || !String.IsNullOrEmpty(owner.ConfirmedDocument) || owner.Matches.Count>0)
                     throw new IOException("Проверьте решение по документу: "+key);
                 ids.Add(key,BomImport.ResolveOwner(api,owner,journal));
@@ -90,6 +95,7 @@ internal static class VaultImport
                         PartImport.Save(path,journal);
                         VerifyReceipt(api,doc,receipt);
                         receipt["state"]="verified";
+                        receipt["bytes"]=source.Length;
                         PartImport.Save(path,journal);
                         sent+=source.Length; completed++;
                     }

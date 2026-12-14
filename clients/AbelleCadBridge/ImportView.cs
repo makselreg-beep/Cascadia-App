@@ -18,6 +18,7 @@ internal sealed partial class Bridge
     readonly Label connection=new Label {Text="Нет подключения",AutoSize=true};
     readonly TextBox detail=new TextBox {Dock=DockStyle.Bottom,Height=80,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical};
     readonly Label totals=new Label {Dock=DockStyle.Top,Height=45};
+    readonly Label results=new Label {Dock=DockStyle.Bottom,AutoSize=true};
     readonly TabControl tabs=new TabControl {Dock=DockStyle.Fill};
     readonly DataGridView grid=new DataGridView {Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,RowHeadersVisible=false};
     Cascadia api;
@@ -35,6 +36,7 @@ internal sealed partial class Bridge
             MessageBox.Show(this,"Устраните структурные конфликты плана.");return;
         }
         var docs=(List<Map>)plan["physicalDocuments"];
+        var parts=Proposals.ToList();
         var owners=new Dictionary<string,Proposal>();
         using(var dialog=new Form{Text="Подтверждение загрузки в "+api.Server,Width=900,Height=460,StartPosition=FormStartPosition.CenterParent}){
             var table=new DataGridView{Dock=DockStyle.Fill,AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false};
@@ -66,7 +68,7 @@ internal sealed partial class Bridge
         SetBusy(true); grid.Enabled=tools.Enabled=false;
         try {
             var progress=new Progress<string>(s=>connection.Text=s);
-            string result=await Task.Run(()=>VaultImport.Run(api,docs,owners,progress));
+            string result=await Task.Run(()=>VaultImport.Run(api,docs,parts,owners,progress));
             MessageBox.Show(this,result);
         }catch(Exception ex){MessageBox.Show(this,ex.Message,"Загрузка остановлена");}
         finally{grid.Enabled=tools.Enabled=true;SetBusy(false);connection.Text="Подключено • "+api.Server;}
@@ -142,7 +144,7 @@ internal sealed partial class Bridge
             } catch(Exception ex){MessageBox.Show(this,ex.Message,"Создание остановлено");}
             finally {grid.Enabled=tools.Enabled=true; SetBusy(false);connection.Text="Подключено • "+api.Server;}
         };
-        page.Controls.AddRange(new Control[]{grid,detail,totals,tools});
+        page.Controls.AddRange(new Control[]{grid,detail,results,totals,tools});
         tabs.TabPages.Add(cad);
         tabs.TabPages.Add(page);
         Controls.AddRange(new Control[]{tabs,buttons,auth});
@@ -157,7 +159,7 @@ internal sealed partial class Bridge
     void Disconnect(){
         api=null; designs.Items.Clear(); connection.Text="Нет подключения"; ClearPlan();
     }
-    void ClearPlan(){plan=null; grid.Rows.Clear(); detail.Clear(); totals.Text=""; UpdateActions();}
+    void ClearPlan(){plan=null; grid.Rows.Clear(); detail.Clear(); totals.Text=results.Text=""; UpdateActions();}
     void UpdateActions(){
         read.Enabled=!busy && !reading;
         prepare.Enabled=!reading && !busy && json!=null && api!=null && designs.SelectedItem!=null;
@@ -170,6 +172,20 @@ internal sealed partial class Bridge
     void SetBusy(bool value){
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;
         UpdateActions();
+        if(!busy && api!=null && plan!=null){
+            try{
+                string path=PartImport.JournalPath(api);
+                var j=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+                var parts=Proposals.Where(p=>j.ContainsKey(p.Key)).Select(p=>j[p.Key]).ToList();
+                var docs=(List<Map>)plan["physicalDocuments"];
+                var uploaded=docs.Where(d=>j.ContainsKey("vault:"+d.S("DocumentKey")) && j["vault:"+d.S("DocumentKey")].S("state")=="verified").ToList();
+                int reused=docs.Count(d=>j.ContainsKey("reuse:"+d.S("DocumentKey")) && !j.ContainsKey("vault:"+d.S("DocumentKey")));
+                long bytes=uploaded.Sum(d=>{var v=j["vault:"+d.S("DocumentKey")];return Convert.ToInt64(v.ContainsKey("bytes")?v["bytes"]:d["FileLengthBytes"]);});
+                int created=parts.Count(p=>p.S("state")=="created"), used=parts.Count(p=>p.S("state")=="reused");
+                plan["importCounts"]=new {createdParts=created,reusedParts=used,uploadedDocuments=uploaded.Count,reusedDocuments=reused,uploadedBytes=bytes};
+                results.Text=String.Format("По журналу: Parts создано {0}, использовано {1}; документов загружено {2}, использовано {3}; передано {4:N0} байт",created,used,uploaded.Count,reused,bytes);
+            }catch(Exception ex){results.Text="Не удалось прочитать итоги: "+ex.Message;}
+        }
     }
     async Task Connect(){
         Disconnect(); SetBusy(true);
@@ -220,6 +236,7 @@ internal sealed partial class Bridge
             });
             plan=next;
             RestoreAssignments(previous,available);
+            RestoreRecordedChoices();
             RefreshReview();
             tabs.SelectedIndex=1;
             connection.Text="Подключено • "+choice;

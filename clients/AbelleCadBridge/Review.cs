@@ -102,6 +102,11 @@ internal sealed partial class Bridge
             if(available.Any(d=>d.S("id")==last.TargetDesign))p.TargetDesign=last.TargetDesign;
             p.ExplicitNew=last.ExplicitNew;
             var choice=Picks(p).FirstOrDefault(x=>x.Id==last.ConfirmedPart && x.Version==last.ConfirmedVersion && x.Document==last.ConfirmedDocument && (x.Id!="" || x.Document!=null));
+            if(choice!=null && !String.IsNullOrEmpty(choice.Version)){
+                var before=last.Matches.FirstOrDefault(m=>m.S("versionId")==choice.Version);
+                var after=p.Matches.FirstOrDefault(m=>m.S("versionId")==choice.Version);
+                if(before==null || after==null || !Equals(before["isLatestVersion"],after["isLatestVersion"]))choice=null;
+            }
             if(choice!=null){if(choice.Id!="")p.TargetDesign=choice.Design;p.ConfirmedPart=choice.Id;p.ConfirmedVersion=choice.Version;p.ConfirmedDocument=choice.Document;}
         }
     }
@@ -116,6 +121,27 @@ internal sealed partial class Bridge
         if(bulk.Items.Count>0)bulk.SelectedIndex=0;
         designFilter.SelectedIndex=0;rendering=false;RenderRows();
     }
+    void RestoreRecordedChoices(){
+        string path=PartImport.JournalPath(api);
+        if(!File.Exists(path))return;
+        var journal=Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path));
+        foreach(var p in Proposals){
+            Map choice;
+            if(!String.IsNullOrEmpty(p.ConfirmedDocument) || !String.IsNullOrEmpty(p.ConfirmedPart) || p.ExplicitNew)continue;
+            if(journal.TryGetValue("choice:"+p.Key,out choice)){
+                if(p.Embodiment!=choice.S("embodimentIndex") || !designs.Items.Cast<Choice>().Any(d=>d.Design.S("id")==choice.S("designId")) ||
+                    !p.Matches.Any(m=>m.S("documentId")==choice.S("documentId") && m.S("versionId")==choice.S("versionId") &&
+                        Equals(m["isLatestVersion"],choice["latest"])) ||
+                    !Picks(p).Any(x=>x.Id==choice.S("partId") && x.Document==choice.S("documentId") && x.Version==choice.S("versionId")))continue;
+                p.ConfirmedVersion=choice.S("versionId");p.ConfirmedDocument=choice.S("documentId");
+                p.ConfirmedPart=choice.S("partId");p.ExplicitNew=p.ConfirmedPart=="";
+                p.TargetDesign=choice.S("designId");
+            }else if(journal.TryGetValue(p.Key,out choice) && choice.S("state")=="reused" &&
+                Picks(p).Any(x=>x.Id==choice.S("partId") && x.Design==choice.S("designId"))){
+                p.ConfirmedPart=choice.S("partId");p.TargetDesign=choice.S("designId");
+            }
+        }
+    }
     void RenderRows(){
         rendering=true;
         try{
@@ -125,6 +151,7 @@ internal sealed partial class Bridge
             plan["filesForUpload"]=upload;
             var baseline=(List<object>)plan["structuralConflicts"];
             var conflicts=new List<object>(baseline);
+            var groupIssues=parts.GroupBy(p=>p.DocumentKey).ToDictionary(g=>g.Key,g=>Reuse.Conflict(g));
             grid.Rows.Clear();
             var filter=designFilter.SelectedItem as Pick;
             foreach(var p in descending?parts.OrderByDescending(x=>DesignName(x.TargetDesign)):parts.OrderBy(x=>DesignName(x.TargetDesign))){
@@ -132,6 +159,7 @@ internal sealed partial class Bridge
                 string issue="";
                 if(!existing && !p.ExplicitNew && (p.Candidates.Count>0 || hit))issue=p.Matches.Any(x=>x.ContainsKey("bindings") && x.Rows("bindings").Any()) ? "Проверьте соответствие версии и исполнения" : "Подтвердите Part или выберите новый";
                 else if(hit && String.IsNullOrEmpty(p.ConfirmedVersion))issue=p.Matches.Any(x=>x.S("documentId")!="") ? "Выберите документ и версию для исполнения" : "Требуется сервер с поддержкой общих документов";
+                if(groupIssues[p.DocumentKey]!="")issue=groupIssues[p.DocumentKey];
                 if(issue!="")conflicts.Add(new {key=p.Key,reason=issue});
                 p.Reason=String.Join("; ",new[]{p.BaseReason,issue}.Where(x=>!String.IsNullOrEmpty(x)));
                 p.Action=p.BaseReason!=""?"Разрешить конфликт":hit && p.ExplicitNew?"Новый Part с существующим документом":issue!=""?"Разрешить конфликт":

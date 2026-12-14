@@ -42,13 +42,14 @@ internal static class PartImport
         string path=JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
             var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            Reuse.Check(api,rows,journal,path);
             var pending=new List<Proposal>();
             var seen=new HashSet<string>();
             foreach(var p in rows) {
                 if(String.IsNullOrEmpty(p.Key) || !seen.Add(p.Key))throw new IOException("Неоднозначный ключ плана: "+p.Key);
                 Map entry;
                 if(journal.TryGetValue(p.Key,out entry)) {
-                    if(entry.S("state")!="created" || !ValidId(entry.S("partId")) || !ValidId(entry.S("masterId")))
+                    if((entry.S("state")!="created" && entry.S("state")!="reused") || !ValidId(entry.S("partId")) || !ValidId(entry.S("masterId")))
                         throw new IOException("Сверьте результат предыдущего запроса с Cascadia: "+p.Key+"\nЖурнал: "+path);
                     if(entry.S("designId")!=p.TargetDesign || (!String.IsNullOrEmpty(p.ConfirmedPart) && entry.S("partId")!=p.ConfirmedPart))
                         throw new IOException("Назначение расходится с журналом: "+p.Key);

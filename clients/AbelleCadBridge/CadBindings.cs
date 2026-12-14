@@ -8,6 +8,7 @@ internal static class CadBindings
 {
     sealed class Target {
         internal string Key,Part,Master,Document,Version;
+        internal bool RequireExisting;
         internal int Index;
 
         internal Map Read(Cascadia api,bool create) {
@@ -32,6 +33,7 @@ internal static class CadBindings
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
             if(!File.Exists(path))throw new IOException("Отсутствует журнал создания Parts и загрузки документов.");
             var journal=Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path));
+            Reuse.Check(api,rows,journal,path);
             var targets=new List<Target>();
             var seen=new HashSet<string>();
             var verifiedDocs=new HashSet<string>();
@@ -39,15 +41,15 @@ internal static class CadBindings
             foreach(var p in rows){
                 Map file,part;
                 bool created=journal.TryGetValue(p.Key,out part);
-                if(!journal.TryGetValue("vault:"+p.DocumentKey,out file)){
-                    if(!String.IsNullOrEmpty(p.ConfirmedDocument) || p.Matches.Count>0)continue;
+                bool reuse=journal.TryGetValue("reuse:"+p.DocumentKey,out file);
+                if(!reuse && !journal.TryGetValue("vault:"+p.DocumentKey,out file)){
                     throw new IOException("Сначала загрузите документ: "+p.DocumentKey);
                 }
                 if(!created && p.Key!=file.S("ownerKey")){
                     if(!String.IsNullOrEmpty(p.ConfirmedPart))continue;
                     throw new IOException("Отсутствует журнал создания Part: "+p.Key);
                 }
-                if(verifiedDocs.Add(p.DocumentKey))VaultImport.VerifyReceipt(api,files[p.DocumentKey],file);
+                if(!reuse && verifiedDocs.Add(p.DocumentKey))VaultImport.VerifyReceipt(api,files[p.DocumentKey],file);
                 if((!String.IsNullOrEmpty(p.ConfirmedDocument) && file.S("documentId")!=p.ConfirmedDocument) ||
                     (!String.IsNullOrEmpty(p.ConfirmedVersion) && file.S("versionId")!=p.ConfirmedVersion))
                     throw new IOException("Конфликт документа или версии: "+p.Key);
@@ -56,7 +58,8 @@ internal static class CadBindings
                 int index;
                 if(!Int32.TryParse(p.Embodiment,out index) || index<0 || !seen.Add(id))throw new IOException("Неоднозначная строка: "+p.Key);
                 var t=new Target{Key=p.Key,Part=id,Master=created?part.S("masterId"):api.Part(id).S("masterId"),
-                    Document=file.S("documentId"),Version=file.S("versionId"),Index=index};
+                    Document=file.S("documentId"),Version=file.S("versionId"),Index=index,
+                    RequireExisting=reuse && part!=null && part.S("state")=="reused"};
                 progress.Report("Проверка привязки: "+p.Name);
                 var existing=t.Read(api,false);
                 Map recorded;
@@ -72,6 +75,8 @@ internal static class CadBindings
                 var binding=t.Read(api,false);
                 string key="binding:"+t.Part;
                 if(binding==null){
+                    if(t.RequireExisting)
+                        throw new IOException("Подтверждённая привязка исчезла: "+t.Key);
                     Map prior;
                     if(journal.TryGetValue(key,out prior) && prior.S("state")=="verified")
                         throw new IOException("Подтверждённая привязка исчезла: "+t.Key);

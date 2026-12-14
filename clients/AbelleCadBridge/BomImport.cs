@@ -9,6 +9,7 @@ internal static class BomImport
 {
     sealed class Node {
         internal string Id, Master, Key;
+        internal bool Reused;
         internal readonly Dictionary<string,int> Children=new Dictionary<string,int>();
     }
 
@@ -20,7 +21,7 @@ internal static class BomImport
         string id=p.ConfirmedPart;
         Map entry;
         if(journal.TryGetValue(p.Key,out entry)) {
-            if(entry.S("state")!="created" || entry.S("designId")!=p.TargetDesign ||
+            if((entry.S("state")!="created" && entry.S("state")!="reused") || entry.S("designId")!=p.TargetDesign ||
                 (!String.IsNullOrEmpty(id) && id!=entry.S("partId")))
                 throw new IOException("Сопоставление расходится с журналом: "+p.Key);
             id=entry.S("partId");
@@ -31,14 +32,14 @@ internal static class BomImport
         if(item.S("itemType")!="Part" || item.S("id")!=id || item.S("designId")!=p.TargetDesign ||
             !Guid.TryParse(item.S("masterId"),out parsed) || (entry!=null && item.S("masterId")!=entry.S("masterId")))
             throw new IOException("Проверьте Part, Design и Item Master: "+p.Key);
-        return new Node{Id=id,Master=item.S("masterId"),Key=p.Key};
+        return new Node{Id=id,Master=item.S("masterId"),Key=p.Key,Reused=!String.IsNullOrEmpty(p.ConfirmedPart)};
     }
 
     // An empty, previously untouched parent may be populated. Any nonempty
     // structure must already match the entire immediate composition.
     static List<Map> Inspect(Cascadia api,Node parent,bool recorded) {
         var actual=api.Bom(parent.Id);
-        if(actual.Count==0 && !recorded)return actual;
+        if(actual.Count==0 && !recorded && !parent.Reused)return actual;
         var seen=new HashSet<string>();
         foreach(var line in actual) {
             int expected;
@@ -59,6 +60,7 @@ internal static class BomImport
         string path=PartImport.JournalPath(api);
         using(var guard=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
             var journal=File.Exists(path)?Data.Json().Deserialize<Dictionary<string,Map>>(File.ReadAllText(path)):new Dictionary<string,Map>();
+            Reuse.Check(api,parts,journal,path);
             var nodes=new Dictionary<string,Node>();
             var masters=new HashSet<string>();
             foreach(var p in parts) {

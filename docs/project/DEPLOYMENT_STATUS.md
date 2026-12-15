@@ -1,18 +1,22 @@
 # Local deployment status
 
-Last verified: 2026-12-13
+Deployment checkpoint: 2026-12-15 (last rollout 2026-12-14)
 
 | Component   | Running configuration                                                                                               |
 | ----------- | ------------------------------------------------------------------------------------------------------------------- |
-| Web and API | [localhost:3100](http://localhost:3100), `cascadia-plm3-app-1`, image `cascadia-plm3-app:bridge-022` |
+| Web and API | [localhost:3100](http://localhost:3100), `cascadia-plm3-app-1`, image `cascadia-plm3-app:bridge-030` |
 | Jobs        | `cascadia-plm3-jobs-worker-1`, image `cascadia-plm3-jobs-worker:bridge-022`                            |
 | PostgreSQL  | `cascadia-plm3-postgres-1`, PostgreSQL 18, database `cascadia`                                                      |
 | RabbitMQ    | `cascadia-plm3-rabbitmq-1`, RabbitMQ 3                                                                              |
 | Compose     | Project `cascadia-plm3`, [single-server deployment](../orchestration/deployments/single-server/)                    |
-| Source      | `codex/abelle-cad-bridge-v01`, release checkpoint `4b0beb1`                      |
+| Source      | `codex/abelle-cad-bridge-v01`, app image source `e52e756`, release preparation `e069f37`                      |
 | Build       | Windows PowerShell and Docker, `node:22-bookworm`, dependency volume `cascadia-plm3-node-modules`                   |
 
-All four Compose services are healthy. App and jobs-worker were recreated from their existing release images. PostgreSQL and RabbitMQ retained their container IDs. All volume names and mount destinations, including the shared Vault, match the pre-deployment inventory.
+The 14 December rollout updated only the app using the bridge-030 Compose override. All four services were healthy after rollout. The worker, PostgreSQL, RabbitMQ and Vault volumes were retained. Migration history remained at 0021. The 15 December checkpoint records the completed production import and the open Files display issue (5.7.3a). No deployment or migration was performed for the checkpoint.
+
+## Historical bridge-022 rollout · 2026-12-13
+
+All four Compose services were healthy. App and jobs-worker were recreated from their existing release images. PostgreSQL and RabbitMQ retained their container IDs. All volume names and mount destinations, including the shared Vault, match the pre-deployment inventory.
 
 The production target was verified as postgres:5432/cascadia both in the running app and in the migration image. With app and worker stopped, pg_dump created a custom-format backup (355,814 bytes). pg_restore read the complete archive to /dev/null; the SHA-256 of the Windows copy matched the container copy. Backup: %LOCALAPPDATA%\Cascadia\Backups\cascadia-before-0021-20261213-210352.dump. SHA-256: 77bef39aa23704acbee7cf0779564f88238ed6204157884729c7843d2e4cb78d.
 

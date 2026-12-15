@@ -1,5 +1,11 @@
 # Project state
 
+## Abelle checkpoint · 2026-12-15
+
+Work paused on `codex/abelle-cad-bridge-v01` after client commit `b1253707e9a98f3953911674c3fd2185ccc6e272`. The completed Residental R310 V journal records final server reconciliation at 08:51:52 UTC. All 661 operations were confirmed. The operator reports zero remaining operations and zero known blocks. Recovery, HTTP 429 handling and progress display were verified on the real product. The Files discrepancy between PN-000172 and PN-000216 keeps v0.3.1 acceptance open. Resume with 5.7.3a. [Import quantities](../../clients/AbelleCadBridge/README.md)
+
+## Earlier project state
+
 Last reconciled: 2026-12-11
 
 BOM and Child Part can connect Parts in any readable Design, including

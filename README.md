@@ -1,5 +1,7 @@
 # Cascadia PLM
 
+The Abelle CAD Bridge branch checkpoint of 15 December 2026 records the completed Residental R310 V import. Final v0.3.1 acceptance remains open pending investigation of shared CAD files in Part cards. [Bridge checkpoint](clients/AbelleCadBridge/README.md)
+
 **Open-source product lifecycle management where every engineering change gets its own branch.**
 
 Cascadia keeps a hardware team's parts, BOMs, CAD files, documents, requirements and build records in one system, and runs change control the way Git does. Each change order is an isolated branch: several changes can be in work on the same assembly at once, each one is reviewed as a set of differences, and nothing reaches released data until it is approved and merged.

@@ -1,5 +1,11 @@
 # Project backlog
 
+## Next Abelle task · 2026-12-15
+
+**5.7.3a — diagnose shared CAD document bindings and Files display.** PN-000172 shows НШВ_НШВИ.m3d in Files. PN-000216 shows an empty list. First verify whether the two Parts share a document and identify their bound versions and embodiments. Compare those bindings with the data returned to each Part card and the rows it displays. The cause remains unknown. Final v0.3.1 acceptance is pending.
+
+## Earlier backlog
+
 Last reconciled: 2026-12-11
 
 1. **Next — stabilize the deployed PLM.** Verify Part and ECO/release flows, foreign-owner checkout status, individual and assembly checkout/check-in, and Move to Design using approved test records. Run the focused PostgreSQL races for overlapping assembly checkout, lock takeover and BOM replacement in an approved isolated test target. Record the observed results in the development log.

@@ -142,7 +142,7 @@ internal static class BomImport
                     {"relationships",actual.Select(r=>new Map{{"id",r["id"]},{"targetId",r["targetId"]},{"quantity",r["quantity"]}}).ToArray()}};
                 PartImport.Save(path,journal);
                 if(empty)added+=actual.Count; else matched+=actual.Count;
-                api.Import.Completed("BOM",parent.Key);
+                api.Import.Completed("BOM",parent.Key,journal);
             }
             return String.Format("Строк в обработанных пустых BOM: {0}. Совпали: {1}.",added,matched);
         }

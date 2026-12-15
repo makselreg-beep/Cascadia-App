@@ -38,17 +38,20 @@ internal sealed partial class Bridge
     readonly Label remaining=new Label{Dock=DockStyle.Top,AutoSize=true};
 
     async Task ShowOperations(){
-        var rows=await Task.Run(()=>api.Import.Inspect(api,plan));
-        DisplayOperations(rows);
+        ShowJournalProgress();
+        try{var rows=await Task.Run(()=>api.Import.Inspect(api,plan));DisplayOperations(rows);}
+        catch{DisplayOperations(api.Import.Progress.Observations());throw;}
+        finally{ShowJournalProgress();}
+    }
+    void ShowJournalProgress(){
+        var session=api.Import;
+        remaining.Text=session.Progress.Measure(session.Read(api)).Text;
+        session.ProgressView=new Progress<string>(s=>{if(api!=null && api.Import==session)remaining.Text=s;});
     }
     void DisplayOperations(List<Recovery.Operation> rows){
         operations.DataSource=rows;
         string[] headers={"Этап","Ключ объекта","Состояние","Причина"};
-        for(int i=0;i<headers.Length;i++)operations.Columns[i].HeaderText=headers[i];
-        var tasks=rows.Where(o=>o.Step!="Последняя ошибка").ToList();
-        int done=tasks.Count(o=>o.State==Recovery.Done);
-        remaining.Text=String.Format("Выполнено {0} • Осталось {1} • Заблокировано {2}\n{3}",
-            done,tasks.Count-done,tasks.Count(o=>o.Blocks),api.Import.PathName);
+        for(int i=0;i<Math.Min(headers.Length,operations.Columns.Count);i++)operations.Columns[i].HeaderText=headers[i];
     }
     async Task<string> ExecuteStage(string stage,Func<string> run){
         var session=api.Import;
@@ -90,8 +93,11 @@ internal sealed partial class Bridge
             runStatus.Text="Импорт остановлен. Для продолжения нажмите «Импортировать сборку».";
         }catch(Exception ex){
             runStatus.Text="Импорт остановлен: "+ex.Message;
+            ShowJournalProgress();
             MessageBox.Show(this,ex.Message,"Импорт остановлен");
         }finally{
+            DisplayOperations(api.Import.Progress.Observations());
+            ShowJournalProgress();
             SetBusy(false);connection.Text="Подключено • "+api.Server;
         }
     }
@@ -187,7 +193,7 @@ internal sealed partial class Bridge
                         if(api.Import!=null)api.Import.Dispose();
                         api.Import=session;plan=restored;
                     }
-                    RefreshReview();await ShowOperations();tabs.SelectedIndex=2;
+                    RefreshReview();tabs.SelectedIndex=2;runStatus.Text="";await ShowOperations();
                 }catch(Exception ex){MessageBox.Show(this,ex.Message,"Открытие импорта");}
                 finally{SetBusy(false);}
             }

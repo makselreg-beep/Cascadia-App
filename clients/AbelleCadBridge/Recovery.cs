@@ -15,7 +15,13 @@ internal sealed class Recovery : IDisposable
     internal string ActiveKey;
     internal AssemblyImport Workflow;
     internal void Checkpoint(){if(Workflow!=null)Workflow.Checkpoint();}
-    internal void Completed(string stage,string key){if(Workflow!=null)Workflow.Completed(stage,key);}
+    internal ImportProgress Progress;
+    internal IProgress<string> ProgressView;
+    internal void Completed(string stage,string key,Journal journal){
+        Progress.Observe(new Operation{Step=stage,ObjectKey=key,State=Done});
+        if(ProgressView!=null)ProgressView.Report(Progress.Measure(journal).Text);
+        if(Workflow!=null)Workflow.Completed(stage,key);
+    }
     internal const string Waiting="Ожидает выполнения", Done="Выполнена", Unknown="Неопределённый результат", Conflict="Конфликт", Error="Ошибка";
 
     Recovery(string path){
@@ -46,6 +52,7 @@ internal sealed class Recovery : IDisposable
             string data=Data.Json().Serialize(plan);
             m["plan"]=data;m["sha256"]=Hash(data);
             PartImport.Save(r.PathName,new Journal{{"$import",m}});
+            r.Progress=new ImportProgress(plan);
             return r;
         }catch{r.Dispose();throw;}
     }
@@ -76,6 +83,7 @@ internal sealed class Recovery : IDisposable
             plan["parts"]=json.ConvertToType<List<Proposal>>(plan["parts"]);
             plan["physicalDocuments"]=plan.Rows("physicalDocuments").ToList();
             plan["structuralConflicts"]=((System.Collections.IEnumerable)plan["structuralConflicts"]).Cast<object>().ToList();
+            r.Progress=new ImportProgress(plan);
             return r;
         }catch{r.Dispose();throw;}
     }
@@ -116,6 +124,7 @@ internal sealed class Recovery : IDisposable
                 op.Detail=failure.S("message");if(op.State==Waiting)op.State=Error;
             }
             result.Add(op);
+            if(Progress.Observe(op) && ProgressView!=null)ProgressView.Report(Progress.Measure(j).Text);
         };
         var parts=(List<Proposal>)plan["parts"];
         var lines=Data.Json().Deserialize<List<Map>>(Data.Json().Serialize(plan["bom"]));

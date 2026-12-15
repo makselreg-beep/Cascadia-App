@@ -110,7 +110,8 @@ internal sealed class AssemblyImport : IProgress<string>
     void SaveResult(string state){
         var j=api.Import.Read(api);
         if(state=="Завершён")j.Remove("$error");
-        j["$run"]=new Map{{"state",state},{"stage",stage},{"completed",done.Count},{"total",total},{"bytesSent",Bytes},
+        var summary=api.Import.Progress.Measure(j);
+        j["$run"]=new Map{{"state",state},{"stage",stage},{"completed",summary.Completed},{"total",summary.Total},{"bytesSent",Bytes},
             {"outcomes",outcomes.ToArray()},{"utc",DateTime.UtcNow.ToString("o")}};
         PartImport.Save(api.Import.PathName,j);
     }

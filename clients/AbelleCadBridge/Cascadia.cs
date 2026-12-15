@@ -74,7 +74,7 @@ internal sealed class Cascadia
             int count;
             while((count=source.Read(buffer,0,buffer.Length))>0){
                 output.Write(buffer,0,count);
-                transferred(source.Position);
+                transferred(count);
             }
             output.Write(trailer,0,trailer.Length);
         }

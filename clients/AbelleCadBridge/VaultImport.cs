@@ -57,6 +57,7 @@ internal static class VaultImport
                     if(receipt.S("state")=="received"){
                         receipt["state"]="verified";
                         PartImport.Save(path,journal);
+                        api.Import.Completed("Vault",key,journal);
                     }
                     verified++;
                     continue;
@@ -85,11 +86,12 @@ internal static class VaultImport
                         journal.Add("vault:"+key,receipt);
                         PartImport.Save(path,journal);
                         long last=-1048576;
-                        var file=api.Upload(ids[key],source,position=>{
-                            if(position-last>=1048576 || position==source.Length){
-                                if(api.Import.Workflow!=null)api.Import.Workflow.Bytes=sent+position;
-                                progress.Report(String.Format("Документ {0}/{1} • {2:N0}/{3:N0} байт",completed+1,queue.Count,sent+position,total));
-                                last=position;
+                        var file=api.Upload(ids[key],source,count=>{
+                            sent+=count;
+                            if(api.Import.Workflow!=null)api.Import.Workflow.Bytes=sent;
+                            if(sent-last>=1048576 || source.Position==source.Length){
+                                progress.Report(String.Format("Документ {0}/{1} • передано {2:N0} байт • объём файлов {3:N0} байт",completed+1,queue.Count,sent,total));
+                                last=sent;
                             }
                         });
                         receipt["vaultFileId"]=receipt["versionId"]=Guid.Parse(file.S("id")).ToString();
@@ -100,8 +102,8 @@ internal static class VaultImport
                         receipt["state"]="verified";
                         receipt["bytes"]=source.Length;
                         PartImport.Save(path,journal);
-                        sent+=source.Length; completed++;
-                        api.Import.Completed("Vault",key);
+                        completed++;
+                        api.Import.Completed("Vault",key,journal);
                         progress.Report(String.Format("Сохранено в журнале: {0}/{1} • {2:N0} байт",completed,queue.Count,sent));
                     }
                 } catch(Exception ex){

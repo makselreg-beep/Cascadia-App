@@ -15,6 +15,7 @@ internal static class Reuse
     // Called under the same journal lock as the operation, before any server writes.
     internal static void Check(Cascadia api,List<Proposal> rows,Dictionary<string,Map> journal,string path,bool persist=true) {
         bool changed=false;
+        var completed=new List<KeyValuePair<string,string>>();
         var chosenParts=new HashSet<string>();
         foreach(var group in rows.GroupBy(p=>p.DocumentKey)){
             var first=group.First();
@@ -95,14 +96,19 @@ internal static class Reuse
                     journal.Add(p.Key,new Map{{"state","reused"},{"partId",item["id"]},{"masterId",item["masterId"]},
                         {"designId",item["designId"]},{"embodimentIndex",p.Embodiment}});
                     changed=true;
+                    completed.Add(new KeyValuePair<string,string>("Part",p.Key));
                 }
             }
             if(reuse && !saved){
                 journal.Add(key,new Map{{"state","reused"},{"documentId",first.ConfirmedDocument},{"versionId",first.ConfirmedVersion},
                     {"sha256",first.Hash},{"isLatestVersion",version["isLatestVersion"]}});
                 changed=true;
+                completed.Add(new KeyValuePair<string,string>("Vault",first.DocumentKey));
             }
         }
-        if(changed && persist)PartImport.Save(path,journal);
+        if(changed && persist){
+            PartImport.Save(path,journal);
+            foreach(var operation in completed)api.Import.Completed(operation.Key,operation.Value,journal);
+        }
     }
 }

@@ -76,7 +76,7 @@ internal static class PartImport
                     entry["partId"]=item["id"]; entry["masterId"]=item["masterId"]; entry["state"]="created";
                     Save(path,journal);
                     created++;
-                    api.Import.Completed("Part",p.Key);
+                    api.Import.Completed("Part",p.Key,journal);
                 } catch(Exception ex) {
                     if(ex is Cascadia.AccessRefused || ex is OperationCanceledException || ex is RequestPacing.Rejected){
                         journal.Remove(p.Key);Save(path,journal);throw;

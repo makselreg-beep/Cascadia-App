@@ -92,7 +92,7 @@ internal static class CadBindings
                 receipt["bindingId"]=new Map{{"versionId",binding["versionId"]},{"partId",binding["partId"]}};
                 journal[key]=receipt;
                 PartImport.Save(path,journal);
-                api.Import.Completed("Привязка CAD",t.Key);
+                api.Import.Completed("Привязка CAD",t.Key,journal);
             }
             return String.Format("Отправлено привязок: {0}. Уже совпадали: {1}.",submitted,matched);
         }

@@ -77,9 +77,10 @@ internal static class PartImport
                     Save(path,journal);
                     created++;
                     api.Import.Completed("Part",p.Key);
-                } catch(Cascadia.AccessRefused){
-                    journal.Remove(p.Key);Save(path,journal);throw;
                 } catch(Exception ex) {
+                    if(ex is Cascadia.AccessRefused || ex is OperationCanceledException || ex is RequestPacing.Rejected){
+                        journal.Remove(p.Key);Save(path,journal);throw;
+                    }
                     throw new IOException(p.Key+" — "+ex.Message+"\nСоздано до ошибки: "+created+". Сверьте результат с сервером. Журнал: "+path,ex);
                 }
             }

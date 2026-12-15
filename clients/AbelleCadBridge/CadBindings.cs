@@ -19,7 +19,8 @@ internal static class CadBindings
                     !binding.ContainsKey("embodimentIndex") || Convert.ToInt32(binding["embodimentIndex"])!=Index)
                     throw new IOException("Ответ API расходится с планом.");
                 return binding;
-            }catch(Exception ex){throw new IOException(Key+" — "+ex.Message,ex);}
+            }catch(OperationCanceledException){throw;}
+            catch(Exception ex){throw new IOException(Key+" — "+ex.Message,ex);}
         }
 
         internal Map Receipt(string state){

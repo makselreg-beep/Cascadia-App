@@ -74,7 +74,6 @@ internal sealed partial class Bridge
     async Task ImportAssembly(){
         if(busy || reading || plan==null)return;
         grid.EndEdit();RenderRows();SetBusy(true);
-        stopping=new CancellationTokenSource();
         try{
             var progress=new Progress<string>(s=>runStatus.Text=s);
             var workflow=new AssemblyImport(api,plan,progress,stopping.Token);
@@ -93,7 +92,7 @@ internal sealed partial class Bridge
             runStatus.Text="Импорт остановлен: "+ex.Message;
             MessageBox.Show(this,ex.Message,"Импорт остановлен");
         }finally{
-            stopImport.Visible=false;stopping.Dispose();stopping=null;SetBusy(false);connection.Text="Подключено • "+api.Server;
+            SetBusy(false);connection.Text="Подключено • "+api.Server;
         }
     }
 
@@ -280,6 +279,14 @@ internal sealed partial class Bridge
         openImport.Enabled=!busy && !reading && api!=null;
     }
     void SetBusy(bool value){
+        if(value && stopping==null){
+            stopping=new CancellationTokenSource();
+            if(api!=null)api.Pacing.Stop=stopping.Token;
+        }else if(!value && stopping!=null){
+            if(api!=null)api.Pacing.Stop=CancellationToken.None;
+            stopping.Dispose();stopping=null;
+        }
+        stopImport.Visible=stopImport.Enabled=value;
         busy=value; address.Enabled=username.Enabled=password.Enabled=login.Enabled=designs.Enabled=!busy;
         grid.Enabled=!busy;
         if(export.Parent!=null)export.Parent.Enabled=!busy;
@@ -306,6 +313,8 @@ internal sealed partial class Bridge
         connection.Text="Подключение…";
         try{
             var session=new Cascadia(address.Text);
+            session.Pacing.Stop=stopping.Token;
+            session.Pacing.Status=new Progress<string>(s=>connection.Text=s);
             var list=await Task.Run(()=>{session.Login(user,secret);return session.Designs();});
             api=session;
             foreach(var design in list) designs.Items.Add(new Choice{Design=design});

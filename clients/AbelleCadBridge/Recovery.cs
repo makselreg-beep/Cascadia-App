@@ -105,12 +105,14 @@ internal sealed class Recovery : IDisposable
         Action<string,string,string,Func<string>> check=(step,label,key,verify)=>{
             var op=new Operation{Step=step,ObjectKey=label};
             try{op.State=verify();}
+            catch(OperationCanceledException){throw;}
+            catch(RequestPacing.Rejected){throw;}
             catch(FileNotFoundException ex){op.State=Conflict;op.Detail=ex.Message;}
             catch(InvalidDataException ex){op.State=Conflict;op.Detail=ex.Message;}
             catch(Exception ex){op.State=ex.Message.Contains("Конфликт")?Conflict:Error;op.Detail=ex.Message;}
             op.Blocks=op.State==Unknown || op.State==Conflict || op.State==Error;
             if(op.State==Unknown)op.Detail="Нет однозначного подтверждения. Требуется ручная сверка.";
-            if(failure!=null && failure.S("key")==key && op.State!=Done){
+            if(failure!=null && failure.S("key")==key && op.State!=Done && !(op.State==Waiting && BomImport.RejectedPending(j,key))){
                 op.Detail=failure.S("message");if(op.State==Waiting)op.State=Error;
             }
             result.Add(op);
@@ -133,7 +135,9 @@ internal sealed class Recovery : IDisposable
                 check("BOM",p.Key,key,()=>{
                     Map b;if(!j.TryGetValue(key,out b))return Waiting;
                     var actual=api.Bom(part.S("partId"));
-                    if(actual.Count==0 && b.S("state")=="pending")return Unknown;
+                    if(actual.Count==0 && b.S("state")=="pending")
+                        return BomImport.RejectedPending(j,key) && b.S("partKey")==p.Key && b.S("masterId")==part.S("masterId") &&
+                            String.IsNullOrEmpty(p.ConfirmedPart)?Waiting:Unknown;
                     var expected=edges.ToDictionary(l=>j[l.S("child")].S("partId"),l=>Convert.ToDecimal(l["quantity"]));
                     var ids=b.S("state")=="verified"?b.Rows("relationships").ToDictionary(l=>l.S("targetId"),l=>l.S("id")):null;
                     if(actual.Count!=expected.Count || actual.Select(l=>l.S("targetId")).Distinct().Count()!=expected.Count ||

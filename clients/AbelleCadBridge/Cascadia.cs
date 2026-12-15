@@ -22,6 +22,7 @@ internal sealed class Cascadia
     }
     readonly Uri origin;
     readonly CookieContainer cookies = new CookieContainer();
+    internal readonly RequestPacing Pacing=new RequestPacing();
     public Cascadia(string address)
     {
         origin = new Uri(address, UriKind.Absolute);
@@ -52,12 +53,16 @@ internal sealed class Cascadia
     internal Map CadDocument(string id) {return Request("files/cad-documents/"+Identifier("Чтение CAD","documentId",id));}
 
     internal Map Upload(string owner,FileStream source,Action<long> transferred) {
+        string route="items/"+Identifier("Загрузка","ownerId",owner)+"/files/upload";
+        return Pacing.Send(route,false,()=>{source.Position=0;return UploadOnce(route,source,transferred);});
+    }
+    Map UploadOnce(string route,FileStream source,Action<long> transferred) {
         string boundary="abelle-"+Guid.NewGuid().ToString("N");
         string name=Path.GetFileName(source.Name);
         if(name.IndexOfAny(new[]{'"','\r','\n'})>=0)throw new IOException("Недопустимое имя файла.");
         byte[] header=Encoding.UTF8.GetBytes("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+name+"\"\r\nContent-Type: application/octet-stream\r\n\r\n");
         byte[] trailer=Encoding.ASCII.GetBytes("\r\n--"+boundary+"--\r\n");
-        var request=(HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/items/"+Guid.Parse(owner)+"/files/upload"));
+        var request=(HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/"+route));
         request.CookieContainer=cookies; request.AllowAutoRedirect=false;
         request.Proxy=origin.IsLoopback?null:WebRequest.DefaultWebProxy;
         request.Method="POST"; request.AllowWriteStreamBuffering=false;
@@ -99,6 +104,10 @@ internal sealed class Cascadia
 
     Map Request(string path, Map body = null)
     {
+        return Pacing.Send(path,body==null || path=="files/search-by-sha256",()=>RequestOnce(path,body));
+    }
+    Map RequestOnce(string path, Map body)
+    {
         var request = (HttpWebRequest)WebRequest.Create(new Uri(origin,"/api/v1/" + path));
         request.CookieContainer = cookies;
         request.AllowAutoRedirect = false;
@@ -129,6 +138,7 @@ internal sealed class Cascadia
             using (var response = ex.Response as HttpWebResponse) {
                 if (response == null) throw;
                 int status=(int)response.StatusCode;
+                if(status==429)throw Limit(response);
                 if(request.Method=="POST" && (status==401 || status==403) &&
                     (request.RequestUri.AbsolutePath=="/api/v1/items" || request.RequestUri.AbsolutePath.EndsWith("/files/upload")))
                     throw new AccessRefused("Запрос отклонён до записи (HTTP "+status+"). Проверьте сеанс и права доступа.");
@@ -155,6 +165,19 @@ internal sealed class Cascadia
                 throw new IOException(request.Method + " " + request.RequestUri.AbsolutePath + " — HTTP " + (int)response.StatusCode);
             }
         }
+    }
+
+    internal static RequestPacing.Limited Limit(HttpWebResponse response){
+        var error=new RequestPacing.Limited{Header=response.Headers["Retry-After"]};
+        try{
+            using(var reader=new StreamReader(response.GetResponseStream())){
+                var body=Data.Json().Deserialize<Map>(reader.ReadToEnd());
+                object value;
+                error.BeforeHandler=body!=null && body.TryGetValue("error",out value) &&
+                    value is Map && ((Map)value).S("code")=="RATE_LIMITED";
+            }
+        }catch(ArgumentException){}catch(InvalidOperationException){}
+        return error;
     }
 
     internal void Login(string username,string password) {

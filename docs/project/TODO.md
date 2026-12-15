@@ -38,3 +38,5 @@ Checkout generations, the group checkout implementation, the Parts UI, transacti
 2026-12-14 — Step 5.7.1a release preparation complete. Deployment of the app image remains a separate operation. No migration or worker update is required.
 
 2026-12-15 — 5.7.2a journal opening and read-only reconciliation completed. Handle HTTP 429 and safe resolution of the pending BOM separately before resuming the production import.
+
+2026-12-15 — 5.7.2b completed and checked locally. A subsequent authorized operator session can reopen the production journal and review fresh server reconciliation before deciding whether to continue.

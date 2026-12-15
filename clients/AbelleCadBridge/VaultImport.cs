@@ -104,9 +104,13 @@ internal static class VaultImport
                         api.Import.Completed("Vault",key);
                         progress.Report(String.Format("Сохранено в журнале: {0}/{1} • {2:N0} байт",completed,queue.Count,sent));
                     }
-                } catch(Cascadia.AccessRefused){
-                    journal.Remove("vault:"+key);PartImport.Save(path,journal);throw;
-                } catch(Exception ex){throw new IOException(doc.S("FileName")+" — "+ex.Message+"\nЖурнал: "+path,ex);}
+                } catch(Exception ex){
+                    if(receipt.S("state")=="pending" && (ex is Cascadia.AccessRefused || ex is RequestPacing.Rejected || ex is OperationCanceledException)){
+                        journal.Remove("vault:"+key);PartImport.Save(path,journal);throw;
+                    }
+                    if(ex is OperationCanceledException)throw;
+                    throw new IOException(doc.S("FileName")+" — "+ex.Message+"\nЖурнал: "+path,ex);
+                }
             }
             return String.Format("Загружено документов: {0}, байт: {1:N0}. Проверено по журналу: {2}.",completed,sent,verified);
         }

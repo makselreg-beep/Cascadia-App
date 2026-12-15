@@ -136,3 +136,5 @@ Keep `.agents/`, `AGENTS.local-before-sync-cd5f0b4.md`, the single-server `.env.
 2026-12-14 — Bridge 5.6.2 on codex/abelle-cad-bridge-v01 (base 64d21ec). One confirmed workflow runs the four existing import stages and verifies the plan against the server. Built EXE is in clients/AbelleCadBridge/bin/v0.3. Isolated acceptance passed.
 
 2026-12-14 — Prepared local bridge-030 API image from published e52e75672dd816f031b505a62e7bea21b50088db on codex/abelle-cad-bridge-v01. Isolated startup and Compose image selection verified. Production app and worker still run bridge-022.
+
+2026-12-15 — Production app runs bridge-030. Bridge v0.3.1 (branch codex/abelle-cad-bridge-v01, base e069f37) restores the real journal from the exported plan. Production read-only reconciliation matched 227 Parts and 30 verified BOMs. One pending BOM remains unresolved.

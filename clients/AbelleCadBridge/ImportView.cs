@@ -177,13 +177,14 @@ internal sealed partial class Bridge
         };
         openImport.Click+=async delegate{
             Directory.CreateDirectory(Recovery.Folder);
-            using(var d=new OpenFileDialog{InitialDirectory=Recovery.Folder,Filter="Журнал импорта (*.json)|*.json"}){
+            using(var d=new OpenFileDialog{InitialDirectory=Recovery.Folder,Filter="Журнал или экспортированный план (*.json)|*.json"}){
                 if(d.ShowDialog(this)!=DialogResult.OK)return;
                 SetBusy(true);
                 try{
-                    if(api.Import==null || !String.Equals(api.Import.PathName,d.FileName,StringComparison.OrdinalIgnoreCase)){
+                    string path=Recovery.JournalForSelection(d.FileName);
+                    if(api.Import==null || !String.Equals(api.Import.PathName,path,StringComparison.OrdinalIgnoreCase)){
                         Map restored;
-                        var session=Recovery.Open(api,d.FileName,out restored);
+                        var session=Recovery.Open(api,path,out restored);
                         if(api.Import!=null)api.Import.Dispose();
                         api.Import=session;plan=restored;
                     }

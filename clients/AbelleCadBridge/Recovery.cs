@@ -20,7 +20,7 @@ internal sealed class Recovery : IDisposable
 
     Recovery(string path){
         Directory.CreateDirectory(Folder);
-        Id=Guid.ParseExact(Path.GetFileNameWithoutExtension(path),"N").ToString("N");
+        Id=ImportId(Path.GetFileNameWithoutExtension(path),"имя журнала");
         PathName=Path.Combine(Folder,Id+".json");
         if(!String.Equals(Path.GetFullPath(path),PathName,StringComparison.OrdinalIgnoreCase))
             throw new IOException("Откройте оригинал журнала в "+Folder);
@@ -48,6 +48,24 @@ internal sealed class Recovery : IDisposable
             PartImport.Save(r.PathName,new Journal{{"$import",m}});
             return r;
         }catch{r.Dispose();throw;}
+    }
+    static string ImportId(string value,string field){
+        Guid id;
+        if(!Guid.TryParseExact(value,"N",out id))
+            throw new InvalidDataException("Открытие импорта: "+field+" = «"+value+"». Ожидался GUID из 32 шестнадцатеричных цифр.");
+        return id.ToString("N");
+    }
+    internal static string JournalForSelection(string path){
+        Guid filenameId;
+        if(Guid.TryParseExact(Path.GetFileNameWithoutExtension(path),"N",out filenameId) &&
+            String.Equals(Path.GetDirectoryName(Path.GetFullPath(path)),Folder,StringComparison.OrdinalIgnoreCase))
+            return path;
+        var selected=Data.Json().Deserialize<Map>(File.ReadAllText(path));
+        if(selected==null)throw new InvalidDataException("Открытие импорта: выбран пустой документ.");
+        string id=ImportId(selected.S("importId"),"importId экспортированного плана");
+        string journal=Path.Combine(Folder,id+".json");
+        if(!File.Exists(journal))throw new FileNotFoundException("Журнал импорта отсутствует: "+journal);
+        return journal;
     }
     internal static Recovery Open(Cascadia api,string path,out Map plan){
         var r=new Recovery(path);

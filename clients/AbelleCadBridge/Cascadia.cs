@@ -33,17 +33,23 @@ internal sealed class Cascadia
     internal string Server { get { return origin.AbsoluteUri; } }
     internal string UserId {get; private set;}
     internal Recovery Import;
+    static Guid Identifier(string operation,string field,string value){
+        Guid id;
+        if(!Guid.TryParse(value,out id))
+            throw new InvalidDataException(operation+": "+field+" = «"+value+"». Ожидался GUID.");
+        return id;
+    }
     internal sealed class AccessRefused : IOException {
         internal AccessRefused(string message):base(message){}
     }
     internal Map Binding(string document,string version,string part,int index,bool create) {
-        string path="files/cad-documents/"+Guid.Parse(document)+"/bindings";
-        var body=new Map{{"versionId",Guid.Parse(version).ToString()},{"partId",Guid.Parse(part).ToString()},
+        string path="files/cad-documents/"+Identifier("Привязка CAD","documentId",document)+"/bindings";
+        var body=new Map{{"versionId",Identifier("Привязка CAD","versionId",version).ToString()},{"partId",Identifier("Привязка CAD","partId",part).ToString()},
             {"embodimentIndex",index},{"singleVersion",true}};
         var data=create?Request(path,body):Request(path+"?versionId="+body["versionId"]+"&partId="+body["partId"]+"&embodimentIndex="+index);
         return (Map)data["binding"];
     }
-    internal Map CadDocument(string id) {return Request("files/cad-documents/"+Guid.Parse(id));}
+    internal Map CadDocument(string id) {return Request("files/cad-documents/"+Identifier("Чтение CAD","documentId",id));}
 
     internal Map Upload(string owner,FileStream source,Action<long> transferred) {
         string boundary="abelle-"+Guid.NewGuid().ToString("N");
@@ -81,9 +87,9 @@ internal sealed class Cascadia
         return (Map)data["item"];
     }
 
-    internal Map Part(string id) {return (Map)Request("parts/"+Guid.Parse(id))["part"];}
+    internal Map Part(string id) {return (Map)Request("parts/"+Identifier("Чтение Part","partId",id))["part"];}
     internal List<Map> Bom(string id) {
-        return Request("items/"+Guid.Parse(id)+"/relationships?type=BOM").Rows("relationships").ToList();
+        return Request("items/"+Identifier("Чтение BOM","parentPartId",id)+"/relationships?type=BOM").Rows("relationships").ToList();
     }
     internal void AddBom(List<Map> lines) {
         var result=Request("relationships/batch-create",new Map{{"relationships",lines},{"replaceExisting",false}});
